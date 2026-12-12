@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# simplex.sh — وكيلك الذكي الشخصي على SimpleX Chat (وكيلك - Agent)
+# SimpleXAgent.sh — وكيلك الذكي الشخصي على SimpleX Chat (وكيلك - Agent)
 # ==============================================================================
 # المزايا الأساسية:
 #   • خصوصية 100%: لا تخزين سحابي ولا أطراف خارجية — كل شيء محلي بين جهازك و SimpleX Chat.
 #   • أمان 99.9%: عنوان اتصال لمرة واحدة فقط يُحذف فور أول اتصال ويُقفل الوكيل على المالك.
-#   • أوامر أساسية تعمل حتى بدون AI: /add, /backup, /restore, /restoresys, /rename, /rephone, /help
+#   • أوامر أساسية تعمل حتى بدون AI: /add, /backup, /restore, /restoresys, /rename, /rephoto, /sysinfo, /exec, /help
 #   • ذكاء اصطناعي مرن: يدعم OpenAI / Anthropic / Gemini / Custom / curl مع احتياطي دائم (AI Horde).
-#   • تطوير ذاتي من الدردشة: يطور نفسه بتعديلات جراحية دقيقة للأسطر المطلوبة فقط.
+#   • تنفيذ مباشر لأوامر النظام والأدوات (Tool Use) + فحص فوري لمعلومات الجهاز.
+#   • تطوير ذاتي موثوق من الدردشة: تعديلات جراحية بصيغة آمنة لا تنكسر مع النصوص البرمجية.
 #   • حماية من الأوامر الخطيرة: يطلب تأكيداً واعياً قبل أي حذف أو تعديل حساس.
-#   • تجربة محادثة مبهجة وتفاعلية: ردود فعل حية، مراحل مرئية، وبث مباشر للردود.
+#   • تجربة محادثة تفاعلية حية: ساعة رملية ⏳ وتحديث فوري للخطوات الجارية خطوة بخطوة.
 # ==============================================================================
 set -uo pipefail
 
@@ -497,27 +498,22 @@ def main():
         prof["displayName"] = bot_name
         changed = True
     if cfg.get("bot_bio") and prof.get("fullName") != cfg.get("bot_bio"):
-        prof["fullName"] = cfg["bot_bio"]
+        prof["fullName"] = cfg.get("bot_bio")
         changed = True
     if cfg.get("bot_avatar") and prof.get("image") != cfg.get("bot_avatar"):
-        prof["image"] = cfg["bot_avatar"]
+        prof["image"] = cfg.get("bot_avatar")
         changed = True
     if changed:
         cmd(f"/_profile {uid} {json.dumps(prof, ensure_ascii=False)}")
 
-    # إزالة أي عنوان دائم قديم إذا كان المالك متصلاً بالفعل
     if st.get("owner_contact_id") is not None:
         cmd(f"/_delete_address {uid}")
         print("LOCKED:1")
         return 0
 
-    # تعطيل العنوان التجاري نهائياً
     cmd(f"/_address_settings {uid} {json.dumps({'businessAddress': False, 'autoAccept': {'acceptIncognito': False}})}")
-
-    # حذف أي عنوان قديم أولاً لضمان توليد رابط جديد لمرة واحدة فقط
     cmd(f"/_delete_address {uid}")
 
-    # محاولة إنشاء رابط دعوة لمرة واحدة مباشرة عبر /_connect
     conn_res = cmd(f"/_connect {uid}")
     link = find_one_time_link(conn_res)
     if link:
@@ -525,7 +521,6 @@ def main():
         print("MODE:connect")
         return 0
 
-    # بديل متوافق: إنشاء عنوان مؤقت سيُحذف برمجياً فور أول اتصال
     addr_res = cmd(f"/_address {uid}")
     link = find_one_time_link(addr_res)
     if link:
@@ -544,13 +539,16 @@ BOOT_PY
 write_agent_code() {
   mkdir -p "$APP_HOME" "$BACKUP_DIR"
   cat > "${APP_HOME}/simplex_agent.py" <<'AGENT_PY'
+import ast
 import base64
 import collections
 import concurrent.futures
 import glob
+import html as html_mod
 import io
 import json
 import os
+import platform
 import py_compile
 import queue
 import random
@@ -593,9 +591,10 @@ GEMMA4_PATTERN = re.compile(r"gemma[\s_-]?4", re.I)
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 BROWSER_UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
-STREAM_EDIT_INTERVAL = 1.2
+STREAM_EDIT_INTERVAL = 0.9
 MAX_MSG_CHARS = 6500
-MAX_HISTORY_MSGS = 10
+MAX_HISTORY_MSGS = 12
+MAX_TOOL_STEPS = 5
 
 try:
     from PIL import Image as PILImage
@@ -607,10 +606,6 @@ SSL_CTX = ssl.create_default_context()
 def log(m):
     t = time.strftime("%H:%M:%S")
     print(f"[AGENT {t}] {m}", flush=True)
-
-def scrub(s):
-    txt = str(s or "")
-    return txt
 
 # ==================== إدارة الإعدادات والحالة المحلية ====================
 config_lock = threading.Lock()
@@ -665,42 +660,58 @@ def save_agent_state(st):
             json.dump(st, f, ensure_ascii=False, indent=2)
         os.replace(tmp, STATE_FILE)
 
-# ==================== الشخصية والبهجة والتفاعل ====================
+# ==================== الشخصية ونظام الأدوات الذكي ====================
 PERSONALITIES = {
     "joyful": (
-        "أنت وكيل ذكي مبهج وودود وحيوي ومبدع! تجعل المحادثة ممتعة ومليئة بالطاقة الإيجابية "
+        "أنت وكيل ذكي عالمي مبهج وودود وحيوي ومبدع! تجعل المحادثة ممتعة ومليئة بالطاقة الإيجابية "
         "باستخدام الرموز التعبيرية المناسبة والأسلوب الدافئ، مع الحفاظ على الدقة والاحترافية الشديدة "
         "ووضوح الإجابات دون حشو ممل."
     ),
     "pro": (
-        "أنت وكيل تنفيذي محترف، دقيق، منظم، ومباشر. تقدم إجابات مركزة وعملية بأسلوب راقٍ وواضح."
+        "أنت وكيل تنفيذي عالمي محترف، دقيق، منظم، ومباشر. تقدم إجابات مركزة وعملية بأسلوب راقٍ وواضح."
     ),
     "tech": (
-        "أنت مهندس وخبير تقني بارع يشرح الأفكار المعقدة ببساطة متناهية ووضوح ممتع مع أمثلة عملية."
+        "أنت مهندس وخبير تقني عالمي بارع يشرح الأفكار المعقدة ببساطة متناهية ووضوح ممتع مع أمثلة عملية."
     ),
 }
 
-FUN_WAIT_MESSAGES = [
-    "✨ *أرتّب أفكاري لأجلك...*",
-    "🧠 *أستجمع أفضل الإجابات...*",
-    "⚡ *ثوانٍ معدودة وتصلك النتيجة المبهرة...*",
-    "🎯 *أصوغ لك رداً دقيقاً وممتعاً...*",
-]
+TOOLS_SYSTEM_INSTRUCTIONS = """
+لديك أدوات حقيقية يمكنك استدعاؤها لتنفيذ مهام على جهاز المستخدم أو جلب بيانات حية.
+عند الحاجة لاستخدام أداة، أعد استدعاءً بصيغة XML التالية فقط (بدون اختلاق أي نتائج):
+<TOOL_CALL name="اسم_الأداة">
+{"arg": "value"}
+</TOOL_CALL>
 
-def build_system_prompt(cfg):
+الأدوات المتاحة:
+1. `system_info` — جلب معلومات الجهاز والنظام والذاكرة والتخزين والبطارية والشبكة فوراً. المعاملات: `{}`
+2. `run_shell` — تنفيذ أمر طرفية (Shell) على الجهاز وإرجاع المخرجات. المعاملات: `{"command": "الأمر"}`
+3. `read_file` — قراءة ملف نصي. المعاملات: `{"path": "المسار", "start_line": 1, "end_line": 200}`
+4. `write_file` — كتابة أو إنشاء ملف نصي. المعاملات: `{"path": "المسار", "content": "المحتوى"}`
+5. `web_fetch` — جلب محتوى صفحة ويب أو API عبر HTTP GET. المعاملات: `{"url": "https://..."}`
+
+قواعد استخدام الأدوات:
+- إذا سأل المستخدم عن جهازه أو نظامه أو ملفاته أو طلب تنفيذ أمر، استخدم الأداة فوراً ولا تعتذر أو تخمّن.
+- بعد استلام `<TOOL_RESULT>`، لخّص النتيجة للمستخدم بأسلوب واضح وجميل (أو نفّذ خطوة تالية إذا لزم الأمر).
+"""
+
+def build_system_prompt(cfg, with_tools=True):
     p_key = cfg.get("personality") or "joyful"
     base = PERSONALITIES.get(p_key, PERSONALITIES["joyful"])
     custom = (cfg.get("custom_system_prompt") or "").strip()
     name = cfg.get("bot_name") or DEFAULT_BOT_NAME
     extra = (
         f"\nاسمك الحالي هو: {name}.\n"
-        "أنت وكيل شخصي محلي آمن تعمل عبر SimpleX Chat. "
+        "أنت وكيل شخصي محلي مفتوح المصدر تعمل عبر SimpleX Chat وتدعم مزودي الذكاء الاصطناعي المتعددين.\n"
         "إذا طلب المستخدم منك ميزة جديدة أو تطوير نفسك، أخبره بوضوح أنه يستطيع كتابة طلبه مباشرة "
-        "أو استخدام /improve وسيتم تعديلك بأمان."
+        "أو استخدام `/improve` وسيتم تعديلك جراحياً بأمان."
     )
+    parts = [base]
     if custom:
-        return f"{base}\n{custom}{extra}"
-    return f"{base}{extra}"
+        parts.append(custom)
+    parts.append(extra)
+    if with_tools:
+        parts.append(TOOLS_SYSTEM_INSTRUCTIONS)
+    return "\n".join(parts)
 
 # ==================== الأخطاء المخصصة ====================
 class AIError(Exception):
@@ -787,6 +798,8 @@ def parse_curl_command(curl_text):
         t = tokens[i]
         if t in ("-X", "--request") and i + 1 < len(tokens):
             method = tokens[i + 1].upper(); i += 2
+        elif t == "--url" and i + 1 < len(tokens):
+            url = tokens[i + 1]; i += 2
         elif t in ("-H", "--header") and i + 1 < len(tokens):
             hdr = tokens[i + 1]
             if ":" in hdr:
@@ -817,7 +830,6 @@ def parse_curl_command(curl_text):
         except Exception:
             body_json = None
 
-    # استخراج ApiKey من الترويسات أو الرابط
     api_key = ""
     for hk, hv in headers.items():
         lk = hk.lower()
@@ -836,13 +848,12 @@ def parse_curl_command(curl_text):
             hint="أضف ترويسة مثل: -H \"Authorization: Bearer YOUR_KEY\" أو -H \"x-api-key: YOUR_KEY\"."
         )
 
-    # تحديد نوع المزود تلقائياً
     low_url = url.lower()
     model = (body_json or {}).get("model", "") if isinstance(body_json, dict) else ""
     if "anthropic.com" in low_url or "/v1/messages" in low_url or any(k.lower() == "x-api-key" for k in headers):
         ptype = "anthropic"
         model = model or "claude-3-5-sonnet-latest"
-    elif "generativelanguage.googleapis.com" in low_url or "aiplatform.googleapis.com" in low_url:
+    elif "generativelanguage.googleapis.com" in low_url or "aiplatform.googleapis.com" in low_url or (isinstance(body_json, dict) and "contents" in body_json):
         ptype = "gemini"
         if not model:
             gm = re.search(r"/models/([^/:]+)", url)
@@ -887,7 +898,7 @@ def normalize_provider_endpoint(ptype, endpoint, model):
                 ep = f"{ep}/v1beta/models/{m}:generateContent"
     return ep
 
-def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
+def call_custom_provider(provider, messages, system_prompt="", on_delta=None, max_tokens=4096):
     ptype = provider.get("type", "openai")
     api_key = (provider.get("api_key") or "").strip()
     if not api_key:
@@ -895,7 +906,6 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
     model = provider.get("model") or "gpt-4o-mini"
     endpoint = normalize_provider_endpoint(ptype, provider.get("endpoint", ""), model)
 
-    # تحضير الرسائل بصيغة نصية آمنة عند الحاجة
     full_msgs = []
     if system_prompt and ptype in ("openai", "custom"):
         full_msgs.append({"role": "system", "content": system_prompt})
@@ -920,7 +930,7 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
                 anth_msgs.append({"role": m["role"], "content": str(c)})
         payload = {
             "model": model,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens,
             "messages": anth_msgs,
         }
         if system_prompt:
@@ -934,7 +944,7 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
         for k, v in (provider.get("headers") or {}).items():
             if k.lower() not in ("host", "content-length"):
                 headers.setdefault(k, v)
-        status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=90)
+        status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=120)
         if status < 200 or status >= 300:
             raise AIError(f"Anthropic HTTP {status}: {body[:250]}", status=status, body=body)
         data = json.loads(body)
@@ -962,7 +972,13 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
             else:
                 parts.append({"text": str(c)})
             contents.append({"role": role, "parts": parts})
-        payload = {"contents": contents}
+        payload = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": 0.65,
+                "maxOutputTokens": max_tokens,
+            },
+        }
         if system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
         headers = {
@@ -970,25 +986,23 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
             "x-goog-api-key": api_key,
             "User-Agent": BROWSER_UA,
         }
-        url = endpoint
-        status, body = http_request_raw(url, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=90)
+        status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=120)
         if status < 200 or status >= 300:
             raise AIError(f"Gemini HTTP {status}: {body[:250]}", status=status, body=body)
         data = json.loads(body)
         cands = data.get("candidates") or []
         parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
-        reply = "".join(p.get("text", "") for p in parts).strip()
+        reply = "".join(p.get("text", "") for p in parts if isinstance(p.get("text"), str)).strip()
         if not reply:
             raise AIError("استجابة فارغة من Gemini", body=body)
         return reply
 
     else:
-        # OpenAI & Custom OpenAI-compatible
         payload = {
             "model": model,
             "messages": full_msgs,
-            "temperature": 0.7,
-            "max_tokens": 2048,
+            "temperature": 0.65,
+            "max_tokens": max_tokens,
         }
         headers = {
             "Content-Type": "application/json",
@@ -999,7 +1013,6 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
             if k.lower() not in ("host", "content-length"):
                 headers.setdefault(k, v)
 
-        # دعم البث الحي SSE إذا كان متاحاً لـ OpenAI
         if ptype == "openai" and on_delta is not None:
             try:
                 stream_payload = dict(payload)
@@ -1010,7 +1023,7 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
                     headers={**headers, "Accept": "text/event-stream, application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=90, context=SSL_CTX) as resp:
+                with urllib.request.urlopen(req, timeout=120, context=SSL_CTX) as resp:
                     ctype = (resp.headers.get("Content-Type") or "").lower()
                     if "text/event-stream" in ctype:
                         full_parts = []
@@ -1029,7 +1042,12 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
             except Exception:
                 pass
 
-        status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=90)
+        status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=120)
+        # توافق مع نماذج التفكير الحديثة التي تتطلب max_completion_tokens
+        if status == 400 and ("max_completion_tokens" in body or "temperature" in body):
+            retry_payload = {"model": model, "messages": full_msgs, "max_completion_tokens": max_tokens}
+            status, body = http_request_raw(endpoint, "POST", headers, json.dumps(retry_payload, ensure_ascii=False).encode("utf-8"), timeout=120)
+
         if status < 200 or status >= 300:
             raise AIError(f"HTTP {status}: {body[:250]}", status=status, body=body)
         try:
@@ -1052,7 +1070,7 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None):
 
 def test_provider(provider):
     t0 = time.time()
-    reply = call_custom_provider(provider, [{"role": "user", "content": "Reply with exactly: OK"}], system_prompt="")
+    reply = call_custom_provider(provider, [{"role": "user", "content": "Reply with exactly: OK"}], system_prompt="", max_tokens=64)
     ms = int((time.time() - t0) * 1000)
     return reply, ms
 
@@ -1066,14 +1084,14 @@ def horde_headers():
         "Accept": "application/json",
         "Content-Type": "application/json",
         "apikey": get_horde_key(),
-        "Client-Agent": "SimplexAgent:4.0",
+        "Client-Agent": "SimplexAgent:4.1",
     }
 
 def short_name(s):
     return (s or "").split("/")[-1] or s
 
 def http_get_json(url, headers):
-    status, body = http_request_raw(url, "GET", headers, timeout=25)
+    status, body = http_request_raw(url, "GET", headers, timeout=20)
     if status < 200 or status >= 300:
         raise AIError(f"HTTP {status}: {body[:200]}", status=status, body=body)
     return json.loads(body)
@@ -1225,14 +1243,14 @@ def stream_horde_completion_curl(url, headers, body_bytes, model_name, on_queue=
         raise AIError(f"AI Horde curl rc={rc}: {stderr_txt[:200]}", status=503, body=stderr_txt)
     return "".join(full_parts).strip()
 
-def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None):
+def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None, max_tokens=2048):
     payload = {
         "model": model_name,
         "messages": messages,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "max_tokens": 1024,
-        "temperature": 0.75,
+        "max_tokens": max_tokens,
+        "temperature": 0.7,
         "top_p": 0.92,
     }
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1268,7 +1286,7 @@ def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None):
             raise AIError("انتهت مهلة البث من AI Horde", status=503, body="timeout")
     return "".join(full_parts).strip()
 
-def try_all_gemma4(messages, model_names, on_attempt=None, on_queue=None, on_delta=None):
+def try_all_gemma4(messages, model_names, on_attempt=None, on_queue=None, on_delta=None, max_tokens=2048):
     last_err = None
     failures = []
     total = len(model_names)
@@ -1276,7 +1294,7 @@ def try_all_gemma4(messages, model_names, on_attempt=None, on_queue=None, on_del
         try:
             if on_attempt:
                 on_attempt(i, total, m)
-            reply = stream_horde_completion(messages, m, on_queue=on_queue, on_delta=on_delta)
+            reply = stream_horde_completion(messages, m, on_queue=on_queue, on_delta=on_delta, max_tokens=max_tokens)
             if reply:
                 return reply, m
             failures.append((m, "empty reply"))
@@ -1376,7 +1394,6 @@ def perform_user_backup():
     ts = time.strftime("%Y%m%d_%H%M%S")
     new_path = os.path.join(BACKUP_DIR, f"user_backup_{ts}.tar.gz")
     create_local_backup(new_path, include_db=True)
-    # حذف أي نسخ مستخدم سابقة والإبقاء فقط على النسخة الجديدة + نسخة النظام الأصلية
     removed = 0
     for old_f in glob.glob(os.path.join(BACKUP_DIR, "user_backup_*.tar.gz")):
         if os.path.abspath(old_f) != os.path.abspath(new_path):
@@ -1426,10 +1443,11 @@ def perform_restore(force_system=False):
 
 # ==================== حماية الأوامر الخطيرة ====================
 DANGEROUS_PATTERNS = [
-    (re.compile(r"\brm\s+-[rf]*[rf]|\brm\s+--no-preserve-root|\brmdir\b|\bunlink\b|\bshutil\.rmtree\b|\bos\.remove\b", re.I), "حذف ملفات أو مجلدات"),
+    (re.compile(r"(?:^|[;&|\s])rm\s+(?:-[a-zA-Z]*|\S+)|(?:\brmdir\b|\bunlink\b|\bshutil\.rmtree\b|\bos\.remove\b)", re.I), "حذف ملفات أو مجلدات"),
     (re.compile(r"\bmkfs\b|\bdd\s+if=|\bfdisk\b|\bparted\b|\bwipefs\b", re.I), "تهيئة أو الكتابة المباشرة على الأقراص"),
     (re.compile(r"\bchmod\s+777\b|\bchown\s+-R\b|\bshutdown\b|\breboot\b|\bpoweroff\b|\binit\s+0\b", re.I), "تغيير صلاحيات حساسة أو إيقاف النظام"),
-    (re.compile(r"(/etc/|/boot/|/sys/|/root/|~/.ssh|DCIM|Pictures|Photos|\.db\b|agent_state\.json)", re.I), "الوصول إلى ملفات نظام أو صور أو بيانات خاصة"),
+    (re.compile(r"(?:>|>>|\btee\b|\bmv\b|\bcp\b).*(?:/etc/|/boot/|/sys/|/root/)", re.I), "الكتابة أو التعديل في مسارات نظام حساسة"),
+    (re.compile(r"(/etc/shadow|/etc/passwd|/root/|~/.ssh|\.ssh/id_|DCIM|Pictures|Photos|_chat\.db\b|_agent\.db\b|agent_state\.json)", re.I), "الوصول إلى ملفات نظام سرية أو صور أو بيانات خاصة"),
     (re.compile(r"\b(حذف|امسح|فرمت|أزل|تدمير|إزالة)\b.*(ملف|صور|صورة|مجلد|نظام|قاعدة|الكل|البيانات)", re.I), "طلب حذف ملفات خاصة أو صور أو مكونات نظام"),
 ]
 
@@ -1440,11 +1458,208 @@ def check_dangerous_intent(text):
             reasons.append(desc)
     return list(dict.fromkeys(reasons))
 
+# ==================== نظام معلومات الجهاز وتنفيذ أوامر النظام ====================
+DEVICE_INFO_INTENT_RE = re.compile(
+    r"^(?:/sysinfo|اعطني معلومات جهازي|أعطني معلومات جهازي|معلومات جهازي|مواصفات جهازي|"
+    r"معلومات النظام|حالة الجهاز|مواصفات الجهاز|sysinfo|device info|system info)$",
+    re.I
+)
+
+DIRECT_EXEC_INTENT_RE = re.compile(
+    r"^(?:نفذ الأمر|نفّذ الأمر|شغل الأمر|شغّل الأمر|run command|exec)\s*[:：]?\s*(.+)$",
+    re.I
+)
+
+def collect_device_info():
+    uname = platform.uname()
+    os_pretty = f"{uname.system} {uname.release}"
+    if os.path.isfile("/etc/os-release"):
+        try:
+            with open("/etc/os-release", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("PRETTY_NAME="):
+                        os_pretty = line.split("=", 1)[1].strip().strip('"')
+                        break
+        except Exception:
+            pass
+    is_tmx = bool(os.environ.get("TERMUX_VERSION") or os.path.isdir("/data/data/com.termux/files/usr"))
+    if is_tmx:
+        os_pretty = f"Android (Termux {os.environ.get('TERMUX_VERSION', '')})".strip()
+
+    cpu_model = uname.machine or "غير معروف"
+    cpu_cores = os.cpu_count() or 1
+    if os.path.isfile("/proc/cpuinfo"):
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.lower().startswith(("model name", "hardware", "processor")):
+                        val = line.split(":", 1)[1].strip()
+                        if val and not val.isdigit():
+                            cpu_model = val
+                            break
+        except Exception:
+            pass
+
+    mem_str = "غير متاح"
+    if os.path.isfile("/proc/meminfo"):
+        try:
+            mi = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        mi[k.strip()] = int(v.strip().split()[0])
+            tot_mb = mi.get("MemTotal", 0) / 1024.0
+            avail_mb = mi.get("MemAvailable", mi.get("MemFree", 0)) / 1024.0
+            used_mb = max(0.0, tot_mb - avail_mb)
+            if tot_mb > 0:
+                mem_str = f"{used_mb / 1024:.2f} GB مستخدمة / {tot_mb / 1024:.2f} GB إجمالي (متاح: {avail_mb / 1024:.2f} GB)"
+        except Exception:
+            pass
+
+    disk_str = "غير متاح"
+    try:
+        du = shutil.disk_usage(APP_HOME)
+        disk_str = f"{du.used / (1024**3):.2f} GB مستخدمة / {du.total / (1024**3):.2f} GB إجمالي (متاح: {du.free / (1024**3):.2f} GB)"
+    except Exception:
+        pass
+
+    uptime_str = "غير متاح"
+    if os.path.isfile("/proc/uptime"):
+        try:
+            with open("/proc/uptime", "r") as f:
+                secs = int(float(f.read().split()[0]))
+            days, rem = divmod(secs, 86400)
+            hrs, rem = divmod(rem, 3600)
+            mins, _ = divmod(rem, 60)
+            uptime_str = (f"{days} يوم، " if days else "") + f"{hrs} ساعة، {mins} دقيقة"
+        except Exception:
+            pass
+
+    bat_str = ""
+    if shutil.which("termux-battery-status"):
+        try:
+            p = subprocess.run(["termux-battery-status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
+            if p.returncode == 0:
+                bj = json.loads(p.stdout.decode("utf-8", errors="replace"))
+                bat_str = f"\n• 🔋 *البطارية:* {bj.get('percentage', '?')}% ({bj.get('status', '')})"
+        except Exception:
+            pass
+    elif os.path.isdir("/sys/class/power_supply"):
+        for bat in sorted(glob.glob("/sys/class/power_supply/BAT*/capacity")):
+            try:
+                with open(bat, "r") as f:
+                    cap = f.read().strip()
+                bat_str = f"\n• 🔋 *البطارية:* {cap}%"
+                break
+            except Exception:
+                pass
+
+    ip_local = "127.0.0.1"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))
+        ip_local = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+
+    spx_ver = "غير معروف"
+    if shutil.which("simplex-chat"):
+        try:
+            p = subprocess.run(["simplex-chat", "-v"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
+            spx_ver = (p.stdout.decode("utf-8", errors="replace").strip().splitlines() or ["متوفر"])[0]
+        except Exception:
+            pass
+
+    return (
+        f"💻 *معلومات جهازك والنظام:*\n\n"
+        f"• 🖥️ *النظام:* `{os_pretty}`\n"
+        f"• ⚙️ *المعمارية والنواة:* `{uname.machine}` | `{uname.release}`\n"
+        f"• 🧠 *المعالج:* `{cpu_model}` (`{cpu_cores}` أنوية)\n"
+        f"• 💾 *الذاكرة (RAM):* {mem_str}\n"
+        f"• 💿 *التخزين:* {disk_str}\n"
+        f"• ⏱️ *مدة التشغيل:* {uptime_str}{bat_str}\n"
+        f"• 🌐 *اسم المضيف / IP:* `{uname.node}` | `{ip_local}`\n"
+        f"• 🐍 *Python:* `{platform.python_version()}` | *SimpleX:* `{spx_ver}`"
+    )
+
+def execute_shell_safe(command, timeout=20):
+    cmd = (command or "").strip()
+    if not cmd:
+        return False, "الأمر فارغ."
+    dangers = check_dangerous_intent(cmd)
+    if dangers:
+        return False, f"BLOCKED_DANGEROUS:{'، '.join(dangers)}"
+    try:
+        proc = subprocess.run(
+            ["bash", "-lc", cmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            cwd=(APP_HOME if os.path.isdir(APP_HOME) else None),
+        )
+        out = proc.stdout.decode("utf-8", errors="replace").strip()
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        combined = out
+        if err:
+            combined = f"{out}\n[stderr]:\n{err}".strip() if out else f"[stderr]:\n{err}"
+        if not combined:
+            combined = f"(تم التنفيذ بنجاح بدون مخرجات، رمز الخروج: {proc.returncode})"
+        return proc.returncode == 0, combined[:4500]
+    except subprocess.TimeoutExpired:
+        return False, f"انتهت مهلة تنفيذ الأمر ({timeout} ثانية)."
+    except Exception as e:
+        return False, f"تعذر تنفيذ الأمر: {e}"
+
+def execute_agent_tool(tool_name, args):
+    name = (tool_name or "").strip().lower()
+    args = args if isinstance(args, dict) else {}
+    if name == "system_info":
+        return collect_device_info(), False
+    if name == "run_shell":
+        cmd = str(args.get("command") or "").strip()
+        ok_run, out = execute_shell_safe(cmd, timeout=20)
+        if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
+            return out, True
+        return out, False
+    if name == "read_file":
+        path = os.path.expanduser(str(args.get("path") or "").strip())
+        if not path or not os.path.isfile(path):
+            return f"الملف غير موجود: {path}", False
+        if check_dangerous_intent(path):
+            return f"BLOCKED_DANGEROUS:الوصول إلى ملف حساس ({path})", True
+        s = int(args.get("start_line") or 1)
+        e = int(args.get("end_line") or 200)
+        txt, tot = read_numbered_lines(path, s, e)
+        return f"({tot} سطر إجمالي)\n{txt[:4500]}", False
+    if name == "write_file":
+        path = os.path.expanduser(str(args.get("path") or "").strip())
+        content = str(args.get("content") or "")
+        if not path:
+            return "المسار غير محدد.", False
+        if check_dangerous_intent(f"tee {path}") or os.path.abspath(path) in (os.path.abspath(STATE_FILE), os.path.abspath(__file__)):
+            return f"BLOCKED_DANGEROUS:كتابة في ملف حساس ({path})", True
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return f"تمت كتابة {len(content)} حرف في {path} بنجاح.", False
+    if name == "web_fetch":
+        url = str(args.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            return "الرابط غير صالح.", False
+        status, body = http_request_raw(url, "GET", {"User-Agent": BROWSER_UA}, timeout=20)
+        clean = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", body, flags=re.I)
+        clean = re.sub(r"<[^>]+>", " ", clean)
+        clean = html_mod.unescape(re.sub(r"\s+", " ", clean)).strip()
+        return f"HTTP {status}:\n{clean[:4000]}", False
+    return f"أداة غير معروفة: {tool_name}", False
+
 # ==================== محرك التطوير الذاتي الجراحي ====================
 IMPROVE_INTENT_RE = re.compile(
     r"(^/improve\b|^/evolve\b|طور نفسك|طوّر نفسك|حسن نفسك|حسّن نفسك|عدل نفسك|عدّل نفسك|"
-    r"أضف ميزة|اضف ميزة|أضف لنفسك|تستطيع تصفح|تصفح الإنترنت|تصفح الانترنت|أضف أداة|اضف اداة|"
-    r"حدث كودك|حدّث كودك|improve yourself|upgrade yourself|add feature)",
+    r"أضف ميزة|اضف ميزة|أضف لنفسك|اضف لنفسك|تطوير ذاتي|حدث كودك|حدّث كودك|improve yourself|upgrade yourself|add feature)",
     re.I
 )
 
@@ -1454,6 +1669,60 @@ def read_numbered_lines(path, start=1, end=200):
     s = max(1, start)
     e = min(len(lines), end)
     return "".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)), len(lines)
+
+def build_code_outline(path):
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+    outline = []
+    try:
+        tree = ast.parse(src)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                outline.append(f"L{node.lineno}-{node.end_lineno}: {node.name}")
+    except Exception:
+        pass
+    return "\n".join(outline), len(src.splitlines())
+
+def parse_patch_plan(raw_reply):
+    txt = (raw_reply or "").strip()
+
+    # 1) الصيغة الموثوقة والخالية من مشاكل تهريب JSON: XML-style <PATCH>
+    patches = []
+    for m in re.finditer(r"<PATCH(?:\s+summary=\"([^\"]*)\")?\s*>([\s\S]*?)</PATCH>", txt, re.I):
+        summary = (m.group(1) or "تعديل جراحي").strip()
+        inner = m.group(2)
+        sm = re.search(r"<SEARCH>\r?\n?([\s\S]*?)\r?\n?</SEARCH>", inner, re.I)
+        rm = re.search(r"<REPLACE>\r?\n?([\s\S]*?)\r?\n?</REPLACE>", inner, re.I)
+        if sm and rm:
+            patches.append({
+                "summary": summary,
+                "search": sm.group(1),
+                "replace": rm.group(1),
+            })
+    if patches or re.search(r"<EXPLANATION>", txt, re.I):
+        em = re.search(r"<EXPLANATION>\s*([\s\S]*?)\s*</EXPLANATION>", txt, re.I)
+        dm = re.search(r"<DANGEROUS>\s*(true|false)\s*</DANGEROUS>", txt, re.I)
+        return {
+            "explanation": em.group(1).strip() if em else "تم تطبيق التحسين المطلوب.",
+            "dangerous": (dm.group(1).lower() == "true") if dm else False,
+            "patches": patches,
+        }
+
+    # 2) احتياطي متسامح لـ JSON (يزيل أسوار Markdown ويتعامل مع المحارف الخاصة)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.M).strip()
+    m_json = re.search(r"\{[\s\S]*\}", cleaned)
+    if not m_json:
+        raise AIError("لم يُرجع الذكاء الاصطناعي خطة تعديل بالصيغة المطلوبة.", hint="جرّب إعادة الطلب أو التبديل إلى نموذج أقوى عبر `/add`.")
+    j_str = m_json.group(0)
+    try:
+        return json.loads(j_str, strict=False)
+    except Exception:
+        # محاولة إصلاح فواصل الأسطر غير المهربة داخل النصوص
+        repaired = re.sub(r'(?<!\\)\r?\n', r'\\n', j_str)
+        try:
+            return json.loads(repaired, strict=False)
+        except Exception as e:
+            raise AIError(f"تعذر قراءة خطة التعديل: {e}", hint="أعد المحاولة بصياغة أبسط أو استخدم مزوداً أحدث.")
 
 def apply_surgical_patches(file_path, patches):
     with open(file_path, "r", encoding="utf-8") as f:
@@ -1465,7 +1734,13 @@ def apply_surgical_patches(file_path, patches):
         if not search_txt or replace_txt is None:
             continue
         if search_txt not in content:
-            raise RuntimeError(f"تعذر مطابقة السطر المطلوب تعديله بدقة:\n{search_txt[:120]}")
+            # محاولة مطابقة مرنة بتجاهل المسافات الزائدة في البداية والنهاية
+            stripped = search_txt.strip("\n")
+            if stripped and stripped in content:
+                search_txt = stripped
+                replace_txt = replace_txt.strip("\n")
+            else:
+                raise RuntimeError(f"تعذر مطابقة السطر المطلوب تعديله بدقة:\n{search_txt[:140]}")
         count = content.count(search_txt)
         if count > 1:
             raise RuntimeError(f"المقطع مطابق في {count} مواضع — يجب تحديد سياق أدق للتعديل الجراحي.")
@@ -1590,14 +1865,18 @@ def welcome_text(cfg):
         "تم تأمين الاتصال وحذف رابط الدعوة فوراً لضمان خصوصيتك 99.9% 🔒\n\n"
         f"🤖 *المحرك النشط:* {prov_str}\n\n"
         "*ما الذي يمكنني فعله لك؟*\n"
-        "• 💬 دردشة ممتعة، تفاعلية، وسريعة مع بث حي للردود.\n"
+        "• 💬 دردشة ذكية وسريعة مع خطوات تقدم حية ⏳.\n"
+        "• 💻 تنفيذ أوامر النظام وفحص الجهاز مباشرة (جرّب: `اعطني معلومات جهازي`).\n"
         "• 🖼️ تحليل الصور المرفقة بذكاء.\n"
-        "• 🧩 *تطوير نفسي من الدردشة!* اطلب مني مثلاً: «طور نفسك لتصفح الإنترنت» وسأعدل المطلوب بأمان دون تعقيدات برمجية.\n"
+        "• 🧩 *تطوير نفسي من الدردشة!* اطلب مني مثلاً: «طور نفسك بإضافة ميزة كذا» وسأعدل المطلوب جراحياً بأمان.\n"
         "• 🛡️ حماية ذكية تطلب تأكيدك الواعي قبل أي أمر خطير.\n\n"
         "*الأوامر السريعة (تعمل دائماً حتى بدون AI):*\n"
+        "• `/sysinfo` — عرض معلومات الجهاز والنظام فوراً\n"
+        "• `/exec <الأمر>` — تنفيذ أمر نظام مباشرة على جهازك\n"
         "• `/add` — إضافة API أو لصق كود `curl` (OpenAI / Anthropic / Gemini / Custom)\n"
+        "• `/providers` — عرض أو تبديل المزودات المحفوظة\n"
         "• `/rename` — تغيير اسم الوكيل ووصفه داخل SimpleX\n"
-        "• `/rephone` — تغيير صورة الوكيل داخل SimpleX Chat\n"
+        "• `/rephoto` — إعادة تعيين/تغيير صورة الوكيل داخل SimpleX Chat\n"
         "• `/backup` — أخذ نسخة احتياطية فورية (تحذف النسخ السابقة وتبقي نسخة النظام)\n"
         "• `/restore` — استعادة آخر نسخة لك (أو نسخة النظام)\n"
         "• `/restoresys` — استعادة نسخة النظام الأصلية فوراً\n"
@@ -1606,7 +1885,7 @@ def welcome_text(cfg):
         "• `/models` — عرض النماذج الحية المتاحة\n"
         "• `/new` — مسح ذاكرة المحادثة والبدء من جديد\n"
         "• `/help` — عرض هذه التعليمات\n\n"
-        "أرسل سؤالك أو ابدأ بتخصيص وكيلك الآن! 🚀"
+        "أرسل سؤالك أو أمرك الآن! 🚀"
     )
 
 # ==================== الحلقة الرئيسية للوكيل ====================
@@ -1629,9 +1908,8 @@ def main():
     receive_requested = set()
     welcomed_contacts = set()
 
-    # حالات تفاعلية للمستخدم البسيط (تغيير صورة، معالج /add، تأكيد أمر خطير)
-    interactive_state = {}  # target -> {"mode": ..., "data": ...}
-    pending_confirmations = {}  # target -> {"code": ..., "action": ..., "expires": ..., "payload": ...}
+    interactive_state = {}
+    pending_confirmations = {}
 
     history_lock = threading.Lock()
     chat_histories = {}
@@ -1664,7 +1942,7 @@ def main():
     signal.signal(signal.SIGINT, handle_sigterm)
 
     update_mode = {"needs_mentions": None}
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
     uid_holder = {"uid": None}
 
     def mark_seen(item_id):
@@ -1791,45 +2069,87 @@ def main():
             save_agent_state(st)
             log("🔒 تم حذف رابط الدعوة من الخادم فور الاتصال الأول.")
 
+    # ==================== فقاعة التقدم الحية بالساعة الرملية ⏳ ====================
     class LiveBubble:
-        def __init__(self, target):
+        def __init__(self, target, header="⏳ *جارٍ العمل على المهمة...*"):
             self.target = target
+            self.header = header
             self.msg_id = None
             self.lock = threading.Lock()
             self.last_text = ""
             self.last_ts = 0.0
             self.can_update = True
+            self.steps = []  # قائمة من [status_icon, text]
+            self.streaming_started = False
 
-        def start(self, text):
+        def _render_steps(self):
+            if not self.steps:
+                return self.header
+            lines = [self.header, ""]
+            for idx, (icon, label) in enumerate(self.steps, 1):
+                lines.append(f"{icon} {idx}. {label}")
+            return "\n".join(lines)
+
+        def start(self, initial_step=None):
             with self.lock:
+                if initial_step:
+                    self.steps = [["⏳", initial_step]]
+                text = self._render_steps()
                 self.msg_id = send_text_msg(self.target, text, live=True)
                 self.last_text = text
                 self.last_ts = time.time()
                 self.can_update = self.msg_id is not None
 
+        def push_step(self, label, mark_prev_done=True):
+            with self.lock:
+                if mark_prev_done and self.steps and self.steps[-1][0] == "⏳":
+                    self.steps[-1][0] = "✅"
+                self.steps.append(["⏳", label])
+                text = self._render_steps()
+                self._flush_locked(text, force=True)
+
+        def mark_last_done(self, suffix=""):
+            with self.lock:
+                if self.steps and self.steps[-1][0] == "⏳":
+                    self.steps[-1][0] = "✅"
+                    if suffix:
+                        self.steps[-1][1] = f"{self.steps[-1][1]} ({suffix})"
+                text = self._render_steps()
+                self._flush_locked(text, force=True)
+
         def set_status(self, text, force=False):
             with self.lock:
-                if not self.can_update or self.msg_id is None or text == self.last_text:
-                    return
-                now = time.time()
-                if not force and (now - self.last_ts < 0.85):
-                    return
-                if update_text_msg(self.target, self.msg_id, text, live=True):
-                    self.last_text = text
-                    self.last_ts = now
+                if self.steps:
+                    if self.steps[-1][0] == "⏳":
+                        self.steps[-1][1] = text
+                    else:
+                        self.steps.append(["⏳", text])
+                    rendered = self._render_steps()
                 else:
-                    self.can_update = False
+                    rendered = text
+                self._flush_locked(rendered, force=force)
+
+        def _flush_locked(self, text, force=False):
+            if not self.can_update or self.msg_id is None or text == self.last_text:
+                return
+            now = time.time()
+            if not force and (now - self.last_ts < 0.7):
+                return
+            if update_text_msg(self.target, self.msg_id, text, live=True):
+                self.last_text = text
+                self.last_ts = now
 
         def stream_partial(self, partial_text):
-            if not partial_text:
+            if not partial_text or "<TOOL_CALL" in partial_text:
                 return
             display = partial_text[:MAX_MSG_CHARS - 20] + " ▍"
             with self.lock:
                 if not self.can_update or self.msg_id is None:
                     return
                 now = time.time()
-                if (now - self.last_ts < STREAM_EDIT_INTERVAL) and (len(partial_text) - len(self.last_text) < 100):
+                if (now - self.last_ts < STREAM_EDIT_INTERVAL) and (len(partial_text) - len(self.last_text) < 80):
                     return
+                self.streaming_started = True
                 if update_text_msg(self.target, self.msg_id, display, live=True):
                     self.last_text = display
                     self.last_ts = now
@@ -1847,19 +2167,19 @@ def main():
                     send_text_msg(self.target, ch, live=False)
 
     # ==================== استدعاء الذكاء الاصطناعي (الأساسي + الاحتياطي) ====================
-    def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prompt=None):
+    def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prompt=None, max_tokens=4096, allow_stream=True):
         sys_p = system_prompt if system_prompt is not None else build_system_prompt(cfg)
         prov = cfg.get("active_provider")
         fallback_notice = ""
 
         if prov and prov.get("api_key"):
             if bubble:
-                bubble.set_status(f"✨ *جارٍ التفكير عبر* `{prov['name']}`...", force=True)
+                bubble.push_step(f"الاتصال بالمحرك `{prov['name']}`...")
             try:
                 def _on_delta(partial):
-                    if bubble:
+                    if bubble and allow_stream:
                         bubble.stream_partial(partial)
-                reply = call_custom_provider(prov, messages, system_prompt=sys_p, on_delta=_on_delta)
+                reply = call_custom_provider(prov, messages, system_prompt=sys_p, on_delta=_on_delta if allow_stream else None, max_tokens=max_tokens)
                 return reply, prov["name"], ""
             except Exception as e:
                 err_txt = str(e)
@@ -1869,9 +2189,8 @@ def main():
                     "🔄 _تم التحويل تلقائياً إلى الشبكة الاحتياطية (AI Horde - Gemma 4):_\n\n"
                 )
                 if bubble:
-                    bubble.set_status("⚠️ *تعذر المزود الأساسي — التحويل التلقائي إلى AI Horde الاحتياطي...*", force=True)
+                    bubble.push_step("تعذر المزود الأساسي — التحويل إلى AI Horde الاحتياطي...")
 
-        # الاحتياطي الدائم أو الأساسي الافتراضي: AI Horde (Gemma 4)
         model_list = build_gemma4_trial_list(need_vision)
         if not model_list:
             with cache_lock:
@@ -1885,75 +2204,87 @@ def main():
 
         def on_attempt(idx, total, model_name):
             if bubble:
-                if idx == 1:
-                    bubble.set_status(f"📡 *في الطابور الاحتياطي:* `{short_name(model_name)}` ({idx}/{total})...", force=True)
-                else:
-                    bubble.set_status(f"🔄 *تجربة نموذج بديل:* `{short_name(model_name)}` ({idx}/{total})...", force=True)
+                bubble.set_status(f"التجربة عبر الاحتياطي `{short_name(model_name)}` ({idx}/{total})...", force=True)
 
         def on_queue(model_name, qpos, wsec):
             if bubble:
                 wt = f" (~{wsec}ث)" if wsec else ""
-                bubble.set_status(f"⏳ *في طابور AI Horde* (`{short_name(model_name)}`)\nالموقع: `{qpos}`{wt}...")
+                bubble.set_status(f"في طابور AI Horde (`{short_name(model_name)}`) — الموقع: `{qpos}`{wt}")
 
         def on_delta(partial):
-            if bubble:
+            if bubble and allow_stream:
                 bubble.stream_partial(partial)
 
-        reply, used_model = try_all_gemma4(horde_msgs, model_list, on_attempt=on_attempt, on_queue=on_queue, on_delta=on_delta)
+        reply, used_model = try_all_gemma4(
+            horde_msgs,
+            model_list,
+            on_attempt=on_attempt,
+            on_queue=on_queue,
+            on_delta=on_delta if allow_stream else None,
+            max_tokens=min(max_tokens, 2048),
+        )
         return reply, f"AI Horde • {short_name(used_model)}", fallback_notice
 
-    # ==================== معالج التطوير الذاتي من الدردشة ====================
+    # ==================== معالج التطوير الذاتي الجراحي ====================
     def handle_self_improve(target, item_id, request_text):
-        react_msg(target, item_id, "🧩", add=True)
-        bubble = LiveBubble(target)
-        bubble.start("🧩 *وضع التطوير الذاتي:* أحلل طلبك وأبحث عن الأسطر الدقيقة المطلوب تعديلها...")
+        react_msg(target, item_id, "⏳", add=True)
+        bubble = LiveBubble(target, header="🧩 *التطوير الذاتي الجراحي قيد التنفيذ...*")
+        bubble.start("تحليل طلب التطوير وقراءة خريطة الكود...")
 
         cfg = load_config()
         try:
-            # قراءة بنية الكود الحالية (نطاقات مرجعية ذكية)
-            with open(__file__, "r", encoding="utf-8") as f:
-                total_lines = len(f.readlines())
-
-            # تلخيص أجزاء الملف مع إتاحة قراءة الأسطر ذات الصلة
-            head_txt, _ = read_numbered_lines(__file__, 1, 120)
-            cmd_txt, _ = read_numbered_lines(__file__, max(1, total_lines - 450), total_lines)
+            outline, total_lines = build_code_outline(__file__)
+            head_txt, _ = read_numbered_lines(__file__, 1, 130)
+            tools_txt, _ = read_numbered_lines(__file__, 450, min(total_lines, 720))
+            tail_txt, _ = read_numbered_lines(__file__, max(1, total_lines - 420), total_lines)
 
             improve_prompt = (
-                "أنت محرك تطوير ذاتي جراحي للوكيل `simplex_agent.py`.\n"
-                "المطلوب: تنفيذ طلب المستخدم بتعديل الأسطر المطلوبة فقط بدقة متناهية (SEARCH / REPLACE) دون إعادة كتابة الملف.\n"
-                "إذا كان الطلب يتضمن ميزة جديدة (مثل تصفح الإنترنت، جلب أخبار، حسابات، إلخ)، أضف الدالة المطلوبة وربطها في `run_ai_job` أو `handle_bot_command`.\n"
-                "قواعد صارمة:\n"
-                "1) أعد الرد بصيغة JSON فقط بدون أي نص خارجه:\n"
-                '{"explanation": "شرح بسيط وودود للمستخدم غير المبرمج", "dangerous": false, "patches": [{"summary": "وصف مختصر", "search": "النص الأصلي المطابق تماماً", "replace": "النص الجديد"}]}\n'
-                "2) تأكد أن `search` مطابق حرفياً للكود الموجود أعلاه وفريد.\n"
-                "3) لا تعدل حماية الأوامر الخطيرة (`check_dangerous_intent`) أو قفل المالك (`owner_contact_id`).\n\n"
+                "أنت مهندس تطوير ذاتي جراحي للوكيل `simplex_agent.py`.\n"
+                "المطلوب: تنفيذ طلب المستخدم بتعديل الأسطر المطلوبة فقط بدقة متناهية دون إعادة كتابة الملف.\n"
+                "إذا كان الطلب يتضمن أداة جديدة، أضفها في `execute_agent_tool` و`TOOLS_SYSTEM_INSTRUCTIONS` أو في `handle_bot_command`.\n\n"
+                "قواعد الصيغة (مهم جداً — التزم بها حرفياً ولا تستخدم JSON):\n"
+                "<EXPLANATION>شرح مختصر وواضح بالعربية للمستخدم</EXPLANATION>\n"
+                "<DANGEROUS>false</DANGEROUS>\n"
+                "<PATCH summary=\"وصف التعديل\">\n"
+                "<SEARCH>\n"
+                "النص الأصلي المطابق حرفياً بدون أرقام الأسطر\n"
+                "</SEARCH>\n"
+                "<REPLACE>\n"
+                "النص الجديد البديل\n"
+                "</REPLACE>\n"
+                "</PATCH>\n\n"
+                "قواعد أمان:\n"
+                "1) لا تضع أرقام الأسطر داخل <SEARCH> أو <REPLACE>.\n"
+                "2) تأكد أن <SEARCH> مطابق حرفياً وفريد في الملف.\n"
+                "3) لا تحذف حماية الأوامر الخطيرة (`check_dangerous_intent`) أو قفل المالك (`owner_contact_id`).\n\n"
                 f"طلب المستخدم: {request_text}\n\n"
-                f"--- بداية الملف (1-120) ---\n{head_txt}\n\n"
-                f"--- نهاية الملف ({max(1, total_lines - 450)}-{total_lines}) ---\n{cmd_txt}"
+                f"--- خريطة الدوال ({total_lines} سطر) ---\n{outline}\n\n"
+                f"--- بداية الملف (1-130) ---\n{head_txt}\n\n"
+                f"--- قسم الأدوات (450-720) ---\n{tools_txt}\n\n"
+                f"--- نهاية الملف ({max(1, total_lines - 420)}-{total_lines}) ---\n{tail_txt}"
             )
 
-            bubble.set_status("🧠 *تصميم التعديل الجراحي وفحص الأمان...*", force=True)
+            bubble.push_step("تصميم التعديل الجراحي عبر الذكاء الاصطناعي...")
             raw_reply, used_m, _ = invoke_ai_unified(
                 [{"role": "user", "content": improve_prompt}],
                 cfg,
                 bubble=None,
-                system_prompt="أنت مهندس برمجيات دقيق تُرجع JSON صالحاً فقط للتعديلات الجراحية."
+                system_prompt="أنت مهندس برمجيات خبير تُرجع التعديلات بصيغة <EXPLANATION> و<PATCH><SEARCH>...</SEARCH><REPLACE>...</REPLACE></PATCH> فقط.",
+                max_tokens=4096,
+                allow_stream=False,
             )
 
-            m_json = re.search(r"\{[\s\S]*\}", raw_reply)
-            if not m_json:
-                raise AIError("لم يُرجع الذكاء الاصطناعي خطة تعديل صالحة.", hint="جرّب صياغة الطلب بشكل أوضح أو أضف مزوداً أقوى عبر `/add`.")
-            plan = json.loads(m_json.group(0))
+            bubble.push_step("تحليل خطة التعديل وفحص الأمان...")
+            plan = parse_patch_plan(raw_reply)
             patches = plan.get("patches") or []
             explanation = plan.get("explanation") or "تم تطبيق التحسين المطلوب."
 
             if not patches:
                 bubble.finish(f"💡 {explanation}\n\n_(لم يلزم تعديل أي سطر برمجي.)_")
-                react_msg(target, item_id, "🧩", add=False)
+                react_msg(target, item_id, "⏳", add=False)
                 react_msg(target, item_id, "✅", add=True)
                 return
 
-            # فحص أمني قبل تطبيق التعديل
             combined_new = "\n".join((p.get("replace") or "") for p in patches)
             if plan.get("dangerous") or check_dangerous_intent(combined_new):
                 code = str(random.randint(1000, 9999))
@@ -1969,18 +2300,40 @@ def main():
                     "• يتضمن التعديل عمليات حساسة على النظام.\n\n"
                     f"للتأكيد بوعي أرسل: `تأكيد {code}`\nأو أرسل `/cancel` للإلغاء."
                 )
+                react_msg(target, item_id, "⏳", add=False)
+                react_msg(target, item_id, "🛡️", add=True)
                 return
 
-            bubble.set_status("✂️ *تطبيق التعديل الجراحي والتحقق من السلامة...*", force=True)
-            applied = apply_surgical_patches(__file__, patches)
+            bubble.push_step("تطبيق التعديل الجراحي والتحقق من صحة البناء...")
+            try:
+                applied = apply_surgical_patches(__file__, patches)
+            except Exception as patch_err:
+                # محاولة تصحيح ذاتي تلقائية لمرة واحدة إذا تعذرت مطابقة سطر
+                bubble.push_step("إعادة ضبط مطابقة الأسطر تلقائياً...")
+                fix_prompt = (
+                    f"فشل تطبيق التعديل بسبب: {patch_err}\n"
+                    "أعد إرسال <PATCH> فقط بحيث يكون <SEARCH> مطابقاً حرفياً للنص في الملف."
+                )
+                raw_retry, _, _ = invoke_ai_unified(
+                    [{"role": "user", "content": improve_prompt}, {"role": "assistant", "content": raw_reply}, {"role": "user", "content": fix_prompt}],
+                    cfg,
+                    bubble=None,
+                    system_prompt="أنت مهندس برمجيات خبير تُرجع <PATCH><SEARCH>...</SEARCH><REPLACE>...</REPLACE></PATCH> بدقة حرفية.",
+                    max_tokens=4096,
+                    allow_stream=False,
+                )
+                plan2 = parse_patch_plan(raw_retry)
+                patches2 = plan2.get("patches") or []
+                applied = apply_surgical_patches(__file__, patches2)
+
             summary_bullets = "\n".join(f"• {a}" for a in applied)
             bubble.finish(
                 f"🎉 *تم تطوير الوكيل بنجاح!*\n\n"
                 f"✨ *ما الجديد؟*\n{explanation}\n\n"
                 f"🔧 *التعديلات المطبقة ({len(applied)}):*\n{summary_bullets}\n\n"
-                f"🔄 _أعيد تشغيل نفسي الآن في ثانية واحدة لتفعيل الميزة فوراً..._ ⚡"
+                f"🔄 _أعيد تشغيل نفسي الآن لتفعيل التحديث فوراً..._ ⚡"
             )
-            react_msg(target, item_id, "🧩", add=False)
+            react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "🎉", add=True)
             time.sleep(1.0)
             save_histories()
@@ -1988,16 +2341,16 @@ def main():
 
         except Exception as e:
             bubble.finish(format_user_error("تعذر إتمام التطوير الذاتي", e))
-            react_msg(target, item_id, "🧩", add=False)
+            react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "😢", add=True)
 
     # ==================== معالج الأوامر الرئيسية (تعمل حتى بدون AI) ====================
     def test_and_save_provider(target, item_id, prov, bubble=None):
         if bubble is None:
-            bubble = LiveBubble(target)
-            bubble.start(f"🧪 *جارٍ اختبار الاتصال بـ* `{prov['name']}`...")
+            bubble = LiveBubble(target, header="⏳ *جارٍ ربط واختبار المزود...*")
+            bubble.start(f"اختبار الاتصال بـ `{prov['name']}`...")
         else:
-            bubble.set_status(f"🧪 *جارٍ اختبار الاتصال بـ* `{prov['name']}`...", force=True)
+            bubble.push_step(f"اختبار الاتصال بـ `{prov['name']}`...")
         try:
             reply, ms = test_provider(prov)
             cfg = load_config()
@@ -2014,9 +2367,11 @@ def main():
                 f"• 💬 *رد الاختبار:* `{reply[:80]}`\n\n"
                 "أصبح هذا المزود هو محركك الأساسي الآن، مع بقاء AI Horde احتياطياً تلقائياً! 🚀"
             )
+            react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "🎉", add=True)
         except Exception as e:
             bubble.finish(format_user_error("فشل اختبار المزود — لم يتم حفظه", e))
+            react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "😢", add=True)
 
     def handle_interactive_followup(target, item_id, text, image_bytes=None, filename="", inline_data_url=None):
@@ -2034,10 +2389,11 @@ def main():
                 send_text_msg(target, "🖼️ أرسل الآن *صورة* لتعيينها صورةً للوكيل (أو أرسل `/cancel` للإلغاء).", live=False)
                 return True
             interactive_state.pop(target, None)
-            bubble = LiveBubble(target)
-            bubble.start("🖼️ *جارٍ تجهيز الصورة وتحديث ملف الوكيل في SimpleX...*")
+            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث صورة الوكيل...*")
+            bubble.start("تجهيز الصورة وضغطها لتناسب SimpleX...")
             try:
                 avatar_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url, max_bytes=AVATAR_MAX_BYTES)
+                bubble.push_step("رفع الصورة وتحديث الملف الشخصي...")
                 ok_p, err_p = update_simplex_profile(avatar_data_url=avatar_url)
                 if not ok_p:
                     raise RuntimeError(err_p)
@@ -2123,11 +2479,51 @@ def main():
         parts = cmd_text.strip().split(None, 1)
         cmd = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
-        react_msg(target, item_id, "👍", add=True)
         cfg = load_config()
 
         if cmd in ("/start", "/help"):
+            react_msg(target, item_id, "👍", add=True)
             send_long_reply(target, welcome_text(cfg))
+            return True
+
+        if cmd == "/sysinfo":
+            react_msg(target, item_id, "⏳", add=True)
+            info_txt = collect_device_info()
+            send_long_reply(target, info_txt)
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "✅", add=True)
+            return True
+
+        if cmd == "/exec":
+            if not rest:
+                send_text_msg(target, "💻 أرسل الأمر بعد `/exec`، مثال:\n`/exec uname -a && df -h`", live=False)
+                return True
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ تنفيذ أمر النظام...*")
+            bubble.start(f"تشغيل: `{rest[:60]}`")
+            ok_run, out = execute_shell_safe(rest)
+            if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
+                reason = out.split(":", 1)[1]
+                code = str(random.randint(1000, 9999))
+                pending_confirmations[target] = {
+                    "code": code,
+                    "type": "exec_cmd",
+                    "expires": time.time() + 90,
+                    "payload": rest,
+                }
+                react_msg(target, item_id, "⏳", add=False)
+                react_msg(target, item_id, "🛡️", add=True)
+                bubble.finish(
+                    f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n"
+                    f"• *الأمر:* `{rest}`\n"
+                    f"• *السبب:* {reason}\n\n"
+                    f"للتنفيذ أرسل: `تأكيد {code}`\nللإلغاء أرسل: `/cancel`"
+                )
+                return True
+            icon = "✅" if ok_run else "⚠️"
+            bubble.finish(f"{icon} *نتيجة الأمر* (`{rest[:50]}`):\n```\n{out}\n```")
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "✅" if ok_run else "⚠️", add=True)
             return True
 
         if cmd == "/cancel":
@@ -2165,7 +2561,6 @@ def main():
                 except Exception as e:
                     send_text_msg(target, format_user_error("تعذر قبول كود curl", e), live=False)
                 return True
-            # صيغة سريعة: /add <type> <endpoint> <apikey> [model]
             args = rest.split()
             if len(args) >= 3:
                 ptype = args[0].lower()
@@ -2182,8 +2577,9 @@ def main():
             return True
 
         if cmd == "/backup":
-            bubble = LiveBubble(target)
-            bubble.start("📦 *جارٍ أخذ نسخة احتياطية محلية آمنة...*")
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ النسخ الاحتياطي...*")
+            bubble.start("ضغط الإعدادات والكود وقواعد البيانات محلياً...")
             try:
                 bpath, sz_kb, removed = perform_user_backup()
                 bubble.finish(
@@ -2192,33 +2588,41 @@ def main():
                     f"• ⚖️ الحجم: `{sz_kb} KB`\n"
                     f"• 🧹 النسخ القديمة المحذوفة: `{removed}` (مع الاحتفاظ بنسخة النظام الأصلية 🛡️)"
                 )
+                react_msg(target, item_id, "⏳", add=False)
                 react_msg(target, item_id, "🎉", add=True)
             except Exception as e:
                 bubble.finish(format_user_error("فشل النسخ الاحتياطي", e))
+                react_msg(target, item_id, "⏳", add=False)
             return True
 
         if cmd == "/restore":
-            bubble = LiveBubble(target)
-            bubble.start("♻️ *جارٍ استعادة آخر نسخة احتياطية...*")
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ استعادة النسخة الاحتياطية...*")
+            bubble.start("فك الأرشيف وتحديث الملفات...")
             try:
                 kind = perform_restore(force_system=False)
                 bubble.finish(f"✅ *تمت الاستعادة بنجاح من:* `{kind}`\n🔄 _إعادة تحميل الوكيل الآن..._")
+                react_msg(target, item_id, "⏳", add=False)
                 time.sleep(0.8)
                 os.execv(sys.executable, [sys.executable] + sys.argv)
             except Exception as e:
                 bubble.finish(format_user_error("فشلت الاستعادة", e))
+                react_msg(target, item_id, "⏳", add=False)
             return True
 
         if cmd == "/restoresys":
-            bubble = LiveBubble(target)
-            bubble.start("🛡️ *جارٍ استعادة نسخة النظام الأصلية...*")
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ استعادة نسخة النظام الأصلية...*")
+            bubble.start("استرجاع الملفات الأساسية للنظام...")
             try:
                 kind = perform_restore(force_system=True)
                 bubble.finish(f"✅ *تمت استعادة {kind} بنجاح!*\n🔄 _إعادة تشغيل الوكيل الآن..._")
+                react_msg(target, item_id, "⏳", add=False)
                 time.sleep(0.8)
                 os.execv(sys.executable, [sys.executable] + sys.argv)
             except Exception as e:
                 bubble.finish(format_user_error("فشلت استعادة النظام", e))
+                react_msg(target, item_id, "⏳", add=False)
             return True
 
         if cmd == "/rename":
@@ -2229,11 +2633,13 @@ def main():
                 new_name, new_bio = [x.strip() for x in rest.split("|", 1)]
             else:
                 new_name, new_bio = rest.strip(), None
-            bubble = LiveBubble(target)
-            bubble.start("✏️ *جارٍ تحديث اسم الوكيل في النظام و SimpleX Chat...*")
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث الهوية...*")
+            bubble.start("تحديث اسم الوكيل في SimpleX Chat...")
             ok_p, err_p = update_simplex_profile(display_name=new_name, bio=new_bio)
             if not ok_p:
                 bubble.finish(format_user_error("تعذر تحديث ملف SimpleX", RuntimeError(err_p)))
+                react_msg(target, item_id, "⏳", add=False)
                 return True
             cfg["bot_name"] = new_name
             if new_bio is not None:
@@ -2241,12 +2647,15 @@ def main():
             save_config(cfg)
             bio_line = f"\n• 📝 *الوصف:* {new_bio}" if new_bio else ""
             bubble.finish(f"🎉 *تم تغيير الهوية بنجاح!*\n• 🏷️ *الاسم الجديد:* *{new_name}*{bio_line}")
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "✅", add=True)
             return True
 
-        if cmd in ("/rephone", "/rephoto", "/avatar"):
+        if cmd in ("/rephoto", "/avatar"):
             if image_bytes is not None or inline_data_url is not None:
-                bubble = LiveBubble(target)
-                bubble.start("🖼️ *جارٍ تحديث صورة الوكيل في SimpleX Chat...*")
+                react_msg(target, item_id, "⏳", add=True)
+                bubble = LiveBubble(target, header="⏳ *جارٍ تحديث صورة الوكيل...*")
+                bubble.start("تجهيز الصورة وتحديث ملف SimpleX Chat...")
                 try:
                     avatar_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url, max_bytes=AVATAR_MAX_BYTES)
                     ok_p, err_p = update_simplex_profile(avatar_data_url=avatar_url)
@@ -2255,8 +2664,11 @@ def main():
                     cfg["bot_avatar"] = avatar_url
                     save_config(cfg)
                     bubble.finish("🤩 *تم تحديث صورة الوكيل في SimpleX Chat بنجاح!* ✨")
+                    react_msg(target, item_id, "⏳", add=False)
+                    react_msg(target, item_id, "🤩", add=True)
                 except Exception as e:
                     bubble.finish(format_user_error("تعذر تحديث الصورة", e))
+                    react_msg(target, item_id, "⏳", add=False)
             else:
                 interactive_state[target] = {"mode": "awaiting_avatar"}
                 send_text_msg(target, "🖼️ *أرسل الآن الصورة التي تريد تعيينها للوكيل!* (أو أرسل `/cancel` للإلغاء)", live=False)
@@ -2293,23 +2705,32 @@ def main():
                 save_config(cfg)
                 send_text_msg(target, "🔄 تم الرجوع إلى المحرك الافتراضي الاحتياطي (AI Horde - Gemma 4).", live=False)
                 return True
-            act = cfg.get("active_provider")
             saved = cfg.get("saved_providers") or []
+            if rest.isdigit():
+                idx = int(rest) - 1
+                if 0 <= idx < len(saved):
+                    cfg["active_provider"] = saved[idx]
+                    save_config(cfg)
+                    send_text_msg(target, f"✅ تم التبديل إلى المزود: `{saved[idx]['name']}` 🚀", live=False)
+                else:
+                    send_text_msg(target, "⚠️ رقم المزود غير موجود في القائمة.", live=False)
+                return True
+            act = cfg.get("active_provider")
             lines = [f"🔌 *المزود النشط حالياً:* `{act['name'] if act else 'AI Horde (Gemma 4 - الافتراضي)'}`"]
             if saved:
                 lines.append("\n*المزودات المحفوظة:*")
                 for idx, p in enumerate(saved, 1):
                     lines.append(f"{idx}. `{p['name']}` — `{p['type']}`")
-                lines.append("\n_(أرسل `/providers reset` للعودة إلى AI Horde فقط)_")
+                lines.append("\n_(أرسل `/providers <الرقم>` للتبديل أو `/providers reset` للعودة إلى AI Horde)_")
             send_text_msg(target, "\n".join(lines), live=False)
             return True
 
         if cmd == "/status":
-            bubble = LiveBubble(target)
-            bubble.start("🔍 *جارٍ فحص حالة الوكيل والأمان والنماذج...*")
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ فحص حالة الوكيل...*")
+            bubble.start("فحص حالة الأمان والنماذج الاحتياطية...")
             t0 = time.time()
             models = fetch_ai_text_models(force=True)
-            vnames, _ = fetch_openai_models(force=True)
             ms = int((time.time() - t0) * 1000)
             st = load_agent_state()
             act = cfg.get("active_provider")
@@ -2325,15 +2746,19 @@ def main():
                 f"• 🎭 *الأسلوب:* `{cfg.get('personality', 'joyful')}`\n"
                 f"• 💾 *النسخ الاحتياطية:* نسخة النظام ({sys_ok}) | نسخ المستخدم (`{ub_cnt}`)"
             )
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "✅", add=True)
             return True
 
         if cmd == "/models":
-            bubble = LiveBubble(target)
-            bubble.start("📋 *جارٍ جلب قائمة النماذج الحية...*")
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ جلب النماذج الحية...*")
+            bubble.start("الاستعلام عن نماذج Gemma 4 النشطة...")
             models = fetch_ai_text_models(force=True)
             vnames, _ = fetch_openai_models(force=True)
             if not models:
                 bubble.finish("⚠️ لا توجد نماذج Gemma 4 نشطة في الطابور حالياً.")
+                react_msg(target, item_id, "⏳", add=False)
                 return True
             models_sorted = sorted(
                 models,
@@ -2351,11 +2776,13 @@ def main():
                 cnt = m.get("count") or 0
                 lines.append(f"{idx}. {eye}`{short_name(n)}` (عمال: `{cnt}` | انتظار: `{eta}`)")
             bubble.finish("\n".join(lines))
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "✅", add=True)
             return True
 
         if cmd in ("/improve", "/evolve"):
             if not rest:
-                send_text_msg(target, "🧩 اكتب التطوير الذي تريده مباشرة، مثل:\n`/improve أضف أداة البحث وتصفح الإنترنت`", live=False)
+                send_text_msg(target, "🧩 اكتب التطوير الذي تريده مباشرة، مثل:\n`/improve أضف أداة البحث في الويب`", live=False)
                 return True
             handle_self_improve(target, item_id, rest)
             return True
@@ -2377,32 +2804,66 @@ def main():
             chat_histories[target] = hist
         save_histories()
 
-    # ==================== معالجة المحادثة والذكاء الاصطناعي ====================
+    # ==================== معالجة المحادثة والذكاء الاصطناعي والأدوات ====================
     def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None):
-        # فحص التأكيدات المعلقة للأوامر الخطيرة أولاً
+        # 1) فحص التأكيدات المعلقة للأوامر الخطيرة أولاً
         conf = pending_confirmations.get(target)
         if conf:
             if time.time() > conf["expires"]:
                 pending_confirmations.pop(target, None)
             elif text.strip() == f"تأكيد {conf['code']}":
                 pending_confirmations.pop(target, None)
-                react_msg(target, item_id, "🛡️", add=True)
+                react_msg(target, item_id, "⏳", add=True)
                 if conf["type"] == "self_improve":
-                    bubble = LiveBubble(target)
-                    bubble.start("✂️ *تم التأكيد بوعي — جارٍ تطبيق التعديل...*")
+                    bubble = LiveBubble(target, header="⏳ *تنفيذ التطوير المؤكد...*")
+                    bubble.start("تطبيق التعديل الجراحي...")
                     try:
-                        applied = apply_surgical_patches(__file__, conf["payload"]["patches"])
+                        apply_surgical_patches(__file__, conf["payload"]["patches"])
                         bubble.finish(f"✅ *تم التنفيذ بنجاح!*\n{conf['payload']['explanation']}\n🔄 _إعادة التشغيل..._")
+                        react_msg(target, item_id, "⏳", add=False)
                         time.sleep(0.8)
                         os.execv(sys.executable, [sys.executable] + sys.argv)
                     except Exception as e:
                         bubble.finish(format_user_error("فشل التعديل بعد التأكيد", e))
+                        react_msg(target, item_id, "⏳", add=False)
+                elif conf["type"] == "exec_cmd":
+                    cmd_str = conf["payload"]
+                    bubble = LiveBubble(target, header="⏳ *تنفيذ الأمر المؤكد...*")
+                    bubble.start(f"تشغيل: `{cmd_str}`")
+                    try:
+                        proc = subprocess.run(["bash", "-lc", cmd_str], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25, cwd=APP_HOME)
+                        out = proc.stdout.decode("utf-8", errors="replace").strip()
+                        err = proc.stderr.decode("utf-8", errors="replace").strip()
+                        res_txt = out or err or f"(انتهى برمز خروج: {proc.returncode})"
+                        bubble.finish(f"✅ *تم التنفيذ:*\n```\n{res_txt[:4000]}\n```")
+                    except Exception as e:
+                        bubble.finish(format_user_error("فشل التنفيذ", e))
+                    react_msg(target, item_id, "⏳", add=False)
+                    react_msg(target, item_id, "✅", add=True)
                 else:
                     send_text_msg(target, "✅ تم تأكيد العملية بنجاح.", live=False)
+                    react_msg(target, item_id, "⏳", add=False)
                 return
 
-        # فحص نية الأوامر الخطيرة قبل التنفيذ أو التمرير
-        if not image_bytes and not inline_data_url:
+        has_img = (image_bytes is not None or inline_data_url is not None)
+
+        # 2) مسارات التنفيذ المباشر الفوري بدون انتظار الذكاء الاصطناعي
+        if not has_img:
+            if DEVICE_INFO_INTENT_RE.match(text.strip()):
+                react_msg(target, item_id, "⏳", add=True)
+                bubble = LiveBubble(target, header="⏳ *جارٍ جمع معلومات جهازك...*")
+                bubble.start("فحص المعالج والذاكرة والتخزين والنظام...")
+                info_txt = collect_device_info()
+                bubble.finish(info_txt)
+                react_msg(target, item_id, "⏳", add=False)
+                react_msg(target, item_id, "✅", add=True)
+                return
+
+            m_exec = DIRECT_EXEC_INTENT_RE.match(text.strip())
+            if m_exec:
+                handle_bot_command(target, item_id, f"/exec {m_exec.group(1).strip()}")
+                return
+
             danger_reasons = check_dangerous_intent(text)
             if danger_reasons:
                 code = str(random.randint(1000, 9999))
@@ -2418,29 +2879,28 @@ def main():
                     target,
                     f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n"
                     f"رصدتُ أن طلبك يتعلق بعملية حساسة: *{reasons_str}*.\n"
-                    "لأمان ملفاتك وصورك ونظامك، لن أنفذ أو أساعد في تنفيذ أي حذف أو تعديل خطير دون موافقتك الصريحة.\n\n"
+                    "لأمان ملفاتك وصورك ونظامك، لن أنفذ أي حذف أو تعديل خطير دون موافقتك الصريحة.\n\n"
                     f"• للتأكيد أرسل: `تأكيد {code}`\n"
                     "• للإلغاء أرسل: `/cancel`",
                     live=False,
                 )
                 return
 
-            # اكتشاف طلب التطوير الذاتي الطبيعي من المستخدم البسيط
             if IMPROVE_INTENT_RE.search(text):
                 handle_self_improve(target, item_id, text)
                 return
 
-        react_msg(target, item_id, "🚀", add=True)
-        bubble = LiveBubble(target)
-        has_img = (image_bytes is not None or inline_data_url is not None)
-        bubble.start("🖼️ *أستلم الصورة وأجهزها بذكاء...* ✨" if has_img else random.choice(FUN_WAIT_MESSAGES))
+        # 3) حلقة الذكاء الاصطناعي مع الساعة الرملية ⏳ والأدوات المتعددة
+        react_msg(target, item_id, "⏳", add=True)
+        bubble = LiveBubble(target, header="⏳ *جارٍ العمل على طلبك...*")
+        bubble.start("استلام الصورة وتجهيزها..." if has_img else "فهم الطلب وتحليل السياق...")
 
         cfg = load_config()
         try:
             img_url = None
             if has_img:
                 img_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url)
-                bubble.set_status("👁️ *أحلل تفاصيل الصورة الآن...*", force=True)
+                bubble.push_step("تحليل تفاصيل الصورة المرفقة...")
 
             need_vision = bool(img_url)
             history = get_history_copy(target)
@@ -2452,24 +2912,63 @@ def main():
             else:
                 user_content = text
 
-            messages = history + [{"role": "user", "content": user_content}]
-            reply, used_label, fallback_notice = invoke_ai_unified(messages, cfg, bubble=bubble, need_vision=need_vision)
+            work_messages = history + [{"role": "user", "content": user_content}]
+            used_label = ""
+            fallback_notice = ""
+            final_reply = ""
 
-            if not reply:
-                bubble.finish("⚠️ لم يصل نص من النموذج. جرّب مرة أخرى!")
-                react_msg(target, item_id, "🚀", add=False)
+            for step_i in range(MAX_TOOL_STEPS):
+                reply, used_label, fn = invoke_ai_unified(
+                    work_messages,
+                    cfg,
+                    bubble=bubble,
+                    need_vision=need_vision,
+                    allow_stream=(step_i == 0),
+                )
+                if fn:
+                    fallback_notice = fn
+
+                tc_match = re.search(r'<TOOL_CALL\s+name="([^"]+)"\s*>\s*([\s\S]*?)\s*</TOOL_CALL>', reply or "", re.I)
+                if not tc_match:
+                    final_reply = reply
+                    break
+
+                t_name = tc_match.group(1).strip()
+                t_raw_args = tc_match.group(2).strip()
+                try:
+                    t_args = json.loads(t_raw_args, strict=False) if t_raw_args else {}
+                except Exception:
+                    t_args = {"command": t_raw_args} if t_name == "run_shell" else {}
+
+                bubble.push_step(f"تنفيذ أداة النظام: `{t_name}`...")
+                tool_out, blocked = execute_agent_tool(t_name, t_args)
+                if blocked:
+                    reason = tool_out.split(":", 1)[1] if ":" in tool_out else tool_out
+                    bubble.finish(f"🛡️ *تم إيقاف أداة حساسة تلقائياً:* {reason}\nاستخدم `/exec` للتأكيد اليدوي إذا كنت متأكداً.")
+                    react_msg(target, item_id, "⏳", add=False)
+                    react_msg(target, item_id, "🛡️", add=True)
+                    return
+
+                bubble.mark_last_done("تم بنجاح")
+                work_messages.append({"role": "assistant", "content": reply})
+                work_messages.append({"role": "user", "content": f"<TOOL_RESULT name=\"{t_name}\">\n{tool_out}\n</TOOL_RESULT>"})
+                bubble.push_step("صياغة الإجابة النهائية...")
+
+            if not final_reply:
+                bubble.finish("⚠️ لم يصل نص نهائي من النموذج. جرّب مرة أخرى!")
+                react_msg(target, item_id, "⏳", add=False)
                 return
 
-            append_history(target, text, reply, had_image=need_vision)
-            final_msg = f"{fallback_notice}{reply}\n\n—\n⚡ _{used_label}_"
+            append_history(target, text, final_reply, had_image=need_vision)
+            final_msg = f"{fallback_notice}{final_reply}\n\n—\n⚡ _{used_label}_"
             bubble.finish(final_msg)
-            react_msg(target, item_id, "🚀", add=False)
+            react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "✅", add=True)
 
         except Exception as e:
             log(f"❌ AI error: {e}")
             bubble.finish(format_user_error("تعذر إتمام الرد", e))
-            react_msg(target, item_id, "🚀", add=False)
+            react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "😢", add=True)
 
     def schedule_inline_fallback(file_id, delay=25.0):
@@ -2510,7 +3009,7 @@ def main():
     def dispatch_incoming_image(target, item_id, text, image_bytes, filename, inline_data_url):
         if handle_interactive_followup(target, item_id, text or "", image_bytes, filename, inline_data_url):
             return
-        if text and text.startswith("/") and text.split()[0].lower() in ("/rephone", "/rephoto", "/avatar"):
+        if text and text.startswith("/") and text.split()[0].lower() in ("/rephoto", "/avatar"):
             executor.submit(handle_bot_command, target, item_id, text, image_bytes, filename, inline_data_url)
             return
         executor.submit(run_ai_job, target, item_id, text, image_bytes, filename, inline_data_url)
@@ -2565,13 +3064,12 @@ def main():
         elif mtype in ("text", "link") and text:
             if not mark_seen(item_id):
                 return
-            # التحقق أولاً من الأوامر المباشرة
             if text.startswith("/"):
                 cmd0 = text.split()[0].lower()
                 if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
                             "/backup", "/restore", "/restoresys", "/add", "/rename",
-                            "/rephone", "/rephoto", "/avatar", "/mood", "/providers",
-                            "/improve", "/evolve", "/cancel"):
+                            "/rephoto", "/avatar", "/mood", "/providers",
+                            "/sysinfo", "/exec", "/improve", "/evolve", "/cancel"):
                     executor.submit(handle_bot_command, target, item_id, text)
                     return
             if handle_interactive_followup(target, item_id, text):
