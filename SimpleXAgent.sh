@@ -6,7 +6,7 @@
 #   • خصوصية 100%: لا تخزين سحابي ولا أطراف خارجية — كل شيء محلي بين جهازك و SimpleX Chat.
 #   • أمان 99.9%: عنوان اتصال لمرة واحدة فقط يُحذف فور أول اتصال ويُقفل الوكيل على المالك.
 #   • أوامر أساسية تعمل حتى بدون AI: /add, /backup, /restore, /restoresys, /rename, /rephoto, /sysinfo, /exec, /help
-#   • ذكاء اصطناعي مرن: يدعم OpenAI / Anthropic / Gemini / Custom / curl مع احتياطي دائم (AI Horde).
+#   • ذكاء اصطناعي مرن: يدعم OpenAI / Anthropic / Gemini / Custom / curl مع احتياطي دائم (Ai H).
 #   • تنفيذ مباشر لأوامر النظام والأدوات (Tool Use) + فحص فوري لمعلومات الجهاز.
 #   • تطوير ذاتي موثوق من الدردشة: تعديلات جراحية بصيغة آمنة لا تنكسر مع النصوص البرمجية.
 #   • حماية من الأوامر الخطيرة: يطلب تأكيداً واعياً قبل أي حذف أو تعديل حساس.
@@ -581,7 +581,7 @@ HIST_FILE = os.path.join(APP_HOME, "chat_histories.json")
 BACKUP_DIR = os.path.join(APP_HOME, "backups")
 SYSTEM_BACKUP = os.path.join(BACKUP_DIR, "system_backup.tar.gz")
 
-# ==================== إعدادات الذكاء الاصطناعي الاحتياطي (AI Horde) ====================
+# ==================== إعدادات الذكاء الاصطناعي الاحتياطي (Ai H) ====================
 OAI_BASE = base64.b64decode("aHR0cHM6Ly9vYWkuYWlob3JkZS5uZXQvdjE=").decode()
 AI_API = base64.b64decode("aHR0cHM6Ly9haWhvcmRlLm5ldC9hcGk=").decode()
 MAX_IMAGE_BYTES = int(3.5 * 1024 * 1024)
@@ -1074,7 +1074,7 @@ def test_provider(provider):
     ms = int((time.time() - t0) * 1000)
     return reply, ms
 
-# ==================== عميل AI Horde الاحتياطي (Gemma 4) ====================
+# ==================== عميل Ai H الاحتياطي (Gemma 4) ====================
 def get_horde_key():
     return (os.environ.get("AI_API_KEY") or "").strip() or "0000000000"
 
@@ -1238,9 +1238,9 @@ def stream_horde_completion_curl(url, headers, body_bytes, model_name, on_queue=
         status = int(m.group(1))
     if status >= 400:
         err_body = "\n".join(raw_lines)[:500]
-        raise AIError(f"AI Horde {status}: {err_body[:250]}", status=status, body=err_body)
+        raise AIError(f"Ai H {status}: {err_body[:250]}", status=status, body=err_body)
     if rc != 0 and not full_parts:
-        raise AIError(f"AI Horde curl rc={rc}: {stderr_txt[:200]}", status=503, body=stderr_txt)
+        raise AIError(f"Ai H curl rc={rc}: {stderr_txt[:200]}", status=503, body=stderr_txt)
     return "".join(full_parts).strip()
 
 def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None, max_tokens=2048):
@@ -1271,7 +1271,7 @@ def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None, 
         except Exception: pass
         if e.code == 403 and ("cloudflare" in err_body.lower() or "<!doctype html" in err_body.lower()):
             return stream_horde_completion_curl(url, headers, body_bytes, model_name, on_queue=on_queue, on_delta=on_delta)
-        raise AIError(f"AI Horde {e.code}: {err_body[:250]}", status=e.code, body=err_body)
+        raise AIError(f"Ai H {e.code}: {err_body[:250]}", status=e.code, body=err_body)
     except Exception:
         return stream_horde_completion_curl(url, headers, body_bytes, model_name, on_queue=on_queue, on_delta=on_delta)
 
@@ -1283,7 +1283,7 @@ def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None, 
                 parse_sse_line(line, model_name, full_parts, on_queue=on_queue, on_delta=on_delta)
     except socket.timeout:
         if not full_parts:
-            raise AIError("انتهت مهلة البث من AI Horde", status=503, body="timeout")
+            raise AIError("انتهت مهلة البث من Ai H", status=503, body="timeout")
     return "".join(full_parts).strip()
 
 def try_all_gemma4(messages, model_names, on_attempt=None, on_queue=None, on_delta=None, max_tokens=2048):
@@ -1859,7 +1859,7 @@ def chat_prefix(target):
 def welcome_text(cfg):
     bname = cfg.get("bot_name") or DEFAULT_BOT_NAME
     prov = cfg.get("active_provider")
-    prov_str = f"✨ `{prov['name']}` (مع احتياطي AI Horde)" if prov else "🔄 `AI Horde (Gemma 4)` — جاهز فوراً!"
+    prov_str = f"✨ `{prov['name']}` (مع احتياطي Ai H)" if prov else "🔄 `Ai H (Gemma 4)` — جاهز فوراً!"
     return (
         f"🎉 *أهلاً بك يا صديقي في {bname}!*\n"
         "تم تأمين الاتصال وحذف رابط الدعوة فوراً لضمان خصوصيتك 99.9% 🔒\n\n"
@@ -2186,17 +2186,17 @@ def main():
                 log(f"⚠️ فشل المزود الأساسي ({prov['name']}): {err_txt}")
                 fallback_notice = (
                     f"⚠️ _تعذر الاتصال بالمزود الأساسي (`{prov['name']}`): {err_txt[:140]}_\n"
-                    "🔄 _تم التحويل تلقائياً إلى الشبكة الاحتياطية (AI Horde - Gemma 4):_\n\n"
+                    "🔄 _تم التحويل تلقائياً إلى الشبكة الاحتياطية (Ai H - Gemma 4):_\n\n"
                 )
                 if bubble:
-                    bubble.push_step("تعذر المزود الأساسي — التحويل إلى AI Horde الاحتياطي...")
+                    bubble.push_step("تعذر المزود الأساسي — التحويل إلى Ai H الاحتياطي...")
 
         model_list = build_gemma4_trial_list(need_vision)
         if not model_list:
             with cache_lock:
                 last_err = model_cache.get("err") or ""
             raise AIError(
-                f"تعذر جلب نماذج AI Horde الاحتياطية: {last_err}" if last_err else "لا توجد نماذج Gemma 4 متاحة حالياً في الطابور.",
+                f"تعذر جلب نماذج Ai H الاحتياطية: {last_err}" if last_err else "لا توجد نماذج Gemma 4 متاحة حالياً في الطابور.",
                 hint="تحقق من اتصال الإنترنت أو أضف مزوداً خاصاً عبر `/add`."
             )
 
@@ -2209,7 +2209,7 @@ def main():
         def on_queue(model_name, qpos, wsec):
             if bubble:
                 wt = f" (~{wsec}ث)" if wsec else ""
-                bubble.set_status(f"في طابور AI Horde (`{short_name(model_name)}`) — الموقع: `{qpos}`{wt}")
+                bubble.set_status(f"في طابور Ai H (`{short_name(model_name)}`) — الموقع: `{qpos}`{wt}")
 
         def on_delta(partial):
             if bubble and allow_stream:
@@ -2223,7 +2223,7 @@ def main():
             on_delta=on_delta if allow_stream else None,
             max_tokens=min(max_tokens, 2048),
         )
-        return reply, f"AI Horde • {short_name(used_model)}", fallback_notice
+        return reply, f"Ai H • {short_name(used_model)}", fallback_notice
 
     # ==================== معالج التطوير الذاتي الجراحي ====================
     def handle_self_improve(target, item_id, request_text):
@@ -2365,7 +2365,7 @@ def main():
                 f"• 🌐 *الواجهة:* `{prov['type']}`\n"
                 f"• ⚡ *زمن الاستجابة:* `{ms} ms`\n"
                 f"• 💬 *رد الاختبار:* `{reply[:80]}`\n\n"
-                "أصبح هذا المزود هو محركك الأساسي الآن، مع بقاء AI Horde احتياطياً تلقائياً! 🚀"
+                "أصبح هذا المزود هو محركك الأساسي الآن، مع بقاء Ai H احتياطياً تلقائياً! 🚀"
             )
             react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "🎉", add=True)
@@ -2703,7 +2703,7 @@ def main():
             if rest.lower() in ("reset", "clear", "horde"):
                 cfg["active_provider"] = None
                 save_config(cfg)
-                send_text_msg(target, "🔄 تم الرجوع إلى المحرك الافتراضي الاحتياطي (AI Horde - Gemma 4).", live=False)
+                send_text_msg(target, "🔄 تم الرجوع إلى المحرك الافتراضي الاحتياطي (Ai H - Gemma 4).", live=False)
                 return True
             saved = cfg.get("saved_providers") or []
             if rest.isdigit():
@@ -2716,12 +2716,12 @@ def main():
                     send_text_msg(target, "⚠️ رقم المزود غير موجود في القائمة.", live=False)
                 return True
             act = cfg.get("active_provider")
-            lines = [f"🔌 *المزود النشط حالياً:* `{act['name'] if act else 'AI Horde (Gemma 4 - الافتراضي)'}`"]
+            lines = [f"🔌 *المزود النشط حالياً:* `{act['name'] if act else 'Ai H (Gemma 4 - الافتراضي)'}`"]
             if saved:
                 lines.append("\n*المزودات المحفوظة:*")
                 for idx, p in enumerate(saved, 1):
                     lines.append(f"{idx}. `{p['name']}` — `{p['type']}`")
-                lines.append("\n_(أرسل `/providers <الرقم>` للتبديل أو `/providers reset` للعودة إلى AI Horde)_")
+                lines.append("\n_(أرسل `/providers <الرقم>` للتبديل أو `/providers reset` للعودة إلى Ai H)_")
             send_text_msg(target, "\n".join(lines), live=False)
             return True
 
@@ -2741,8 +2741,8 @@ def main():
             bubble.finish(
                 f"📊 *حالة {cfg.get('bot_name', DEFAULT_BOT_NAME)}*\n"
                 f"• 🔐 *الأمان:* {lock_str} | رابط الدعوة: {addr_str}\n"
-                f"• 🤖 *المزود الأساسي:* `{act['name'] if act else 'AI Horde (Gemma 4)'}`\n"
-                f"• 🛡️ *الاحتياطي:* `AI Horde` ({len(models)} نموذج نشط | {ms} ms)\n"
+                f"• 🤖 *المزود الأساسي:* `{act['name'] if act else 'Ai H (Gemma 4)'}`\n"
+                f"• 🛡️ *الاحتياطي:* `Ai H` ({len(models)} نموذج نشط | {ms} ms)\n"
                 f"• 🎭 *الأسلوب:* `{cfg.get('personality', 'joyful')}`\n"
                 f"• 💾 *النسخ الاحتياطية:* نسخة النظام ({sys_ok}) | نسخ المستخدم (`{ub_cnt}`)"
             )
@@ -3287,7 +3287,7 @@ cmd_start() {
     exit 1
   fi
   echo "  💾 التخزين: محلي 100% داخل ${APP_HOME}"
-  echo "  🤖 الذكاء الاصطناعي: AI Horde (Gemma 4) جاهز + قابل للتخصيص عبر /add"
+  echo "  🤖 الذكاء الاصطناعي: Ai H (Gemma 4) جاهز + قابل للتخصيص عبر /add"
   echo "  📜 السجل: ${APP_HOME}/agent.log"
   echo "  🛑 للإيقاف: bash $0 stop"
   echo "════════════════════════════════════════════════════════"
