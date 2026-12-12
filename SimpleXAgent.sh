@@ -5,9 +5,11 @@
 # المزايا الأساسية:
 #   • خصوصية 100%: لا تخزين سحابي ولا أطراف خارجية — كل شيء محلي بين جهازك و SimpleX Chat.
 #   • أمان 99.9%: عنوان اتصال لمرة واحدة فقط يُحذف فور أول اتصال ويُقفل الوكيل على المالك.
-#   • أوامر أساسية تعمل حتى بدون AI: /add, /backup, /restore, /restoresys, /rename, /rephoto, /sysinfo, /exec, /help
+#   • أوامر أساسية تعمل حتى بدون AI: /add, /backup, /restore, /restoresys, /rename, /rebio, /rephoto, /send, /files, /sysinfo, /exec, /help
+#   • دعم كامل وسريع لإرسال واستلام مختلف الوسائط والملفات والمستندات لتنفيذ المشاريع الكبيرة.
 #   • ذكاء اصطناعي مرن: يدعم OpenAI / Anthropic / Gemini / Custom / curl مع احتياطي دائم (Ai H).
 #   • تنفيذ مباشر لأوامر النظام والأدوات (Tool Use) + فحص فوري لمعلومات الجهاز.
+#   • إعادة تشغيل آمنة في مهمة مستقبلية بالخلفية لمنع انقطاع الوكيل عن الدردشة.
 #   • تطوير ذاتي موثوق من الدردشة: تعديلات جراحية بصيغة آمنة لا تنكسر مع النصوص البرمجية.
 #   • حماية من الأوامر الخطيرة: يطلب تأكيداً واعياً قبل أي حذف أو تعديل حساس.
 #   • تجربة محادثة تفاعلية حية: ساعة رملية ⏳ وتحديث فوري للخطوات الجارية خطوة بخطوة.
@@ -567,6 +569,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 PORT = int(sys.argv[1])
 FILES_DIR = sys.argv[2]
@@ -579,6 +582,7 @@ CONFIG_FILE = os.path.join(APP_HOME, "agent_config.json")
 STATE_FILE = os.path.join(APP_HOME, "agent_state.json")
 HIST_FILE = os.path.join(APP_HOME, "chat_histories.json")
 BACKUP_DIR = os.path.join(APP_HOME, "backups")
+PROJECTS_DIR = os.path.join(APP_HOME, "projects")
 SYSTEM_BACKUP = os.path.join(BACKUP_DIR, "system_backup.tar.gz")
 
 # ==================== إعدادات الذكاء الاصطناعي الاحتياطي (Ai H) ====================
@@ -589,12 +593,20 @@ AVATAR_MAX_BYTES = 180 * 1024
 MODEL_CACHE_SEC = 60.0
 GEMMA4_PATTERN = re.compile(r"gemma[\s_-]?4", re.I)
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+AUDIO_EXTS = {".ogg", ".oga", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".flac"}
+TEXT_EXTS = {
+    ".txt", ".md", ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css",
+    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".sh", ".bash",
+    ".zsh", ".c", ".cpp", ".cc", ".h", ".hpp", ".java", ".go", ".rs", ".php",
+    ".rb", ".sql", ".xml", ".csv", ".tsv", ".log", ".env", ".gitignore", ".dockerfile",
+}
 BROWSER_UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
 STREAM_EDIT_INTERVAL = 0.9
 MAX_MSG_CHARS = 6500
 MAX_HISTORY_MSGS = 12
-MAX_TOOL_STEPS = 5
+MAX_TOOL_STEPS = 8
 
 try:
     from PIL import Image as PILImage
@@ -613,7 +625,7 @@ state_file_lock = threading.Lock()
 
 DEFAULT_CONFIG = {
     "bot_name": DEFAULT_BOT_NAME,
-    "bot_bio": "وكيلك الذكي الشخصي — يتطور معك من الدردشة ✨",
+    "bot_bio": "✨ وكيلك الذكي الشخصي",
     "bot_avatar": "",
     "personality": "joyful",
     "custom_system_prompt": "",
@@ -676,7 +688,7 @@ PERSONALITIES = {
 }
 
 TOOLS_SYSTEM_INSTRUCTIONS = """
-لديك أدوات حقيقية يمكنك استدعاؤها لتنفيذ مهام على جهاز المستخدم أو جلب بيانات حية.
+لديك أدوات حقيقية يمكنك استدعاؤها لتنفيذ مهام على جهاز المستخدم أو جلب بيانات حية أو إرسال ملفات ووسائط.
 عند الحاجة لاستخدام أداة، أعد استدعاءً بصيغة XML التالية فقط (بدون اختلاق أي نتائج):
 <TOOL_CALL name="اسم_الأداة">
 {"arg": "value"}
@@ -684,13 +696,15 @@ TOOLS_SYSTEM_INSTRUCTIONS = """
 
 الأدوات المتاحة:
 1. `system_info` — جلب معلومات الجهاز والنظام والذاكرة والتخزين والبطارية والشبكة فوراً. المعاملات: `{}`
-2. `run_shell` — تنفيذ أمر طرفية (Shell) على الجهاز وإرجاع المخرجات. المعاملات: `{"command": "الأمر"}`
+2. `run_shell` — تنفيذ أمر طرفية (Shell) على الجهاز وإرجاع المخرجات (تُجدول أوامر `restart` للوكيل تلقائياً في الخلفية). المعاملات: `{"command": "الأمر"}`
 3. `read_file` — قراءة ملف نصي. المعاملات: `{"path": "المسار", "start_line": 1, "end_line": 200}`
 4. `write_file` — كتابة أو إنشاء ملف نصي. المعاملات: `{"path": "المسار", "content": "المحتوى"}`
 5. `web_fetch` — جلب محتوى صفحة ويب أو API عبر HTTP GET. المعاملات: `{"url": "https://..."}`
+6. `send_file` — إرسال أي ملف أو مستند أو صورة أو فيديو أو مقطع صوتي مباشرة إلى المستخدم في الدردشة. المعاملات: `{"path": "مسار_الملف", "caption": "وصف اختياري"}`
 
 قواعد استخدام الأدوات:
 - إذا سأل المستخدم عن جهازه أو نظامه أو ملفاته أو طلب تنفيذ أمر، استخدم الأداة فوراً ولا تعتذر أو تخمّن.
+- عند العمل على مشاريع كبيرة (إنشاء ملفات، تقارير، أكواد، أرشيف ZIP، صور، مستندات)، أنشئها في مجلد المشاريع أو `write_file`/`run_shell` ثم أرسلها للمستخدم فوراً عبر `send_file`.
 - بعد استلام `<TOOL_RESULT>`، لخّص النتيجة للمستخدم بأسلوب واضح وجميل (أو نفّذ خطوة تالية إذا لزم الأمر).
 """
 
@@ -701,7 +715,8 @@ def build_system_prompt(cfg, with_tools=True):
     name = cfg.get("bot_name") or DEFAULT_BOT_NAME
     extra = (
         f"\nاسمك الحالي هو: {name}.\n"
-        "أنت وكيل شخصي محلي مفتوح المصدر تعمل عبر SimpleX Chat وتدعم مزودي الذكاء الاصطناعي المتعددين.\n"
+        f"مجلد المشاريع المحلي: {PROJECTS_DIR} | مجلد ملفات SimpleX: {FILES_DIR}\n"
+        "أنت وكيل شخصي محلي مفتوح المصدر تعمل عبر SimpleX Chat وتدعم مزودي الذكاء الاصطناعي المتعددين وإرسال واستلام كافة الملفات والوسائط.\n"
         "إذا طلب المستخدم منك ميزة جديدة أو تطوير نفسك، أخبره بوضوح أنه يستطيع كتابة طلبه مباشرة "
         "أو استخدام `/improve` وسيتم تعديلك جراحياً بأمان."
     )
@@ -1043,7 +1058,6 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None, ma
                 pass
 
         status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=120)
-        # توافق مع نماذج التفكير الحديثة التي تتطلب max_completion_tokens
         if status == 400 and ("max_completion_tokens" in body or "temperature" in body):
             retry_payload = {"model": model, "messages": full_msgs, "max_completion_tokens": max_tokens}
             status, body = http_request_raw(endpoint, "POST", headers, json.dumps(retry_payload, ensure_ascii=False).encode("utf-8"), timeout=120)
@@ -1309,7 +1323,7 @@ def try_all_gemma4(messages, model_names, on_attempt=None, on_queue=None, on_del
         raise last_err
     raise AIError(f"فشلت جميع النماذج ({len(failures)}): {summary}")
 
-# ==================== تجهيز وضغط الصور ====================
+# ==================== تجهيز وضغط الصور ومعاينة الملفات ====================
 def guess_mime(raw_bytes, filename=""):
     if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"): return "image/png"
     if raw_bytes.startswith(b"\xff\xd8\xff"): return "image/jpeg"
@@ -1365,6 +1379,68 @@ def prepare_image_data_url(raw_bytes=None, filename="", data_url=None, max_bytes
         raw_bytes, new_mime = compress_image_bytes(raw_bytes, max_bytes)
         mime = new_mime or mime
     return f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+
+def human_size(nbytes):
+    for unit in ("B", "KB", "MB", "GB"):
+        if nbytes < 1024.0:
+            return f"{nbytes:.1f} {unit}" if unit != "B" else f"{int(nbytes)} B"
+        nbytes /= 1024.0
+    return f"{nbytes:.1f} TB"
+
+def extract_file_preview(file_path, max_chars=12000):
+    ext = os.path.splitext(file_path.lower())[1]
+    base = os.path.basename(file_path)
+    try:
+        sz = os.path.getsize(file_path)
+    except Exception:
+        sz = 0
+    meta = f"الاسم: {base} | الحجم: {human_size(sz)} | المسار: {file_path}"
+
+    if ext in TEXT_EXTS or (sz > 0 and sz <= 256 * 1024 and ext == ""):
+        try:
+            with open(file_path, "rb") as f:
+                sample = f.read(min(sz, 65536))
+            if b"\x00" not in sample:
+                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read(max_chars + 500)
+                total_lines = txt.count("\n") + 1
+                truncated = len(txt) > max_chars
+                preview = txt[:max_chars] + ("\n...[تم اختصار الباقي — استخدم read_file لقراءة أسطر محددة]" if truncated else "")
+                return f"{meta} | نوع: نص/كود ({total_lines}+ سطر)\n\n--- محتوى الملف ---\n{preview}"
+        except Exception:
+            pass
+
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                names = zf.namelist()
+                listing = "\n".join(f"  - {n}" for n in names[:80])
+                more = f"\n  ... (+{len(names) - 80} ملف آخر)" if len(names) > 80 else ""
+                return f"{meta} | نوع: أرشيف ZIP ({len(names)} عنصر)\n--- المحتويات ---\n{listing}{more}"
+        except Exception:
+            pass
+
+    if ext in (".tar", ".gz", ".tgz", ".bz2", ".xz"):
+        try:
+            with tarfile.open(file_path, "r:*") as tf:
+                names = tf.getnames()
+                listing = "\n".join(f"  - {n}" for n in names[:80])
+                more = f"\n  ... (+{len(names) - 80} ملف آخر)" if len(names) > 80 else ""
+                return f"{meta} | نوع: أرشيف TAR ({len(names)} عنصر)\n--- المحتويات ---\n{listing}{more}"
+        except Exception:
+            pass
+
+    if ext == ".pdf" and shutil.which("pdftotext"):
+        try:
+            p = subprocess.run(["pdftotext", file_path, "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            if p.returncode == 0:
+                txt = p.stdout.decode("utf-8", errors="replace").strip()
+                if txt:
+                    return f"{meta} | نوع: مستند PDF\n--- نص PDF المستخرج ---\n{txt[:max_chars]}"
+        except Exception:
+            pass
+
+    return f"{meta} | نوع: ملف/وسائط ({ext or 'binary'})"
 
 # ==================== النسخ الاحتياطي والاستعادة المحلية ====================
 def create_local_backup(target_path, include_db=True):
@@ -1450,6 +1526,11 @@ DANGEROUS_PATTERNS = [
     (re.compile(r"(/etc/shadow|/etc/passwd|/root/|~/.ssh|\.ssh/id_|DCIM|Pictures|Photos|_chat\.db\b|_agent\.db\b|agent_state\.json)", re.I), "الوصول إلى ملفات نظام سرية أو صور أو بيانات خاصة"),
     (re.compile(r"\b(حذف|امسح|فرمت|أزل|تدمير|إزالة)\b.*(ملف|صور|صورة|مجلد|نظام|قاعدة|الكل|البيانات)", re.I), "طلب حذف ملفات خاصة أو صور أو مكونات نظام"),
 ]
+
+RESTART_CMD_RE = re.compile(
+    r"(?:^|[;&|\s])(?:bash\s+|sh\s+|\./)?\S*\.sh\s+restart\b",
+    re.I
+)
 
 def check_dangerous_intent(text):
     reasons = []
@@ -1585,13 +1666,34 @@ def collect_device_info():
         f"• 🐍 *Python:* `{platform.python_version()}` | *SimpleX:* `{spx_ver}`"
     )
 
-def execute_shell_safe(command, timeout=20):
+def schedule_background_restart(cmd):
+    restart_log = os.path.join(APP_HOME, "restart.log")
+    bg_script = f"sleep 2; {cmd}"
+    with open(restart_log, "ab") as lf:
+        subprocess.Popen(
+            ["bash", "-lc", bg_script],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            cwd=(APP_HOME if os.path.isdir(APP_HOME) else None),
+            start_new_session=True,
+            close_fds=True,
+        )
+    return (
+        "🔄 تمت جدولة إعادة تشغيل الوكيل في مهمة مستقبلية بالخلفية (بعد ثانيتين) "
+        "لضمان عدم انقطاع المحادثة وإتمام التشغيل بنجاح. سيعود الوكيل للعمل خلال لحظات!"
+    )
+
+def execute_shell_safe(command, timeout=30):
     cmd = (command or "").strip()
     if not cmd:
         return False, "الأمر فارغ."
     dangers = check_dangerous_intent(cmd)
     if dangers:
         return False, f"BLOCKED_DANGEROUS:{'، '.join(dangers)}"
+    if RESTART_CMD_RE.search(cmd) or (os.path.basename(SCRIPT_PATH) in cmd and "restart" in cmd.split()):
+        msg = schedule_background_restart(cmd)
+        return True, msg
     try:
         proc = subprocess.run(
             ["bash", "-lc", cmd],
@@ -1612,49 +1714,6 @@ def execute_shell_safe(command, timeout=20):
         return False, f"انتهت مهلة تنفيذ الأمر ({timeout} ثانية)."
     except Exception as e:
         return False, f"تعذر تنفيذ الأمر: {e}"
-
-def execute_agent_tool(tool_name, args):
-    name = (tool_name or "").strip().lower()
-    args = args if isinstance(args, dict) else {}
-    if name == "system_info":
-        return collect_device_info(), False
-    if name == "run_shell":
-        cmd = str(args.get("command") or "").strip()
-        ok_run, out = execute_shell_safe(cmd, timeout=20)
-        if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
-            return out, True
-        return out, False
-    if name == "read_file":
-        path = os.path.expanduser(str(args.get("path") or "").strip())
-        if not path or not os.path.isfile(path):
-            return f"الملف غير موجود: {path}", False
-        if check_dangerous_intent(path):
-            return f"BLOCKED_DANGEROUS:الوصول إلى ملف حساس ({path})", True
-        s = int(args.get("start_line") or 1)
-        e = int(args.get("end_line") or 200)
-        txt, tot = read_numbered_lines(path, s, e)
-        return f"({tot} سطر إجمالي)\n{txt[:4500]}", False
-    if name == "write_file":
-        path = os.path.expanduser(str(args.get("path") or "").strip())
-        content = str(args.get("content") or "")
-        if not path:
-            return "المسار غير محدد.", False
-        if check_dangerous_intent(f"tee {path}") or os.path.abspath(path) in (os.path.abspath(STATE_FILE), os.path.abspath(__file__)):
-            return f"BLOCKED_DANGEROUS:كتابة في ملف حساس ({path})", True
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
-        return f"تمت كتابة {len(content)} حرف في {path} بنجاح.", False
-    if name == "web_fetch":
-        url = str(args.get("url") or "").strip()
-        if not url.startswith(("http://", "https://")):
-            return "الرابط غير صالح.", False
-        status, body = http_request_raw(url, "GET", {"User-Agent": BROWSER_UA}, timeout=20)
-        clean = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", body, flags=re.I)
-        clean = re.sub(r"<[^>]+>", " ", clean)
-        clean = html_mod.unescape(re.sub(r"\s+", " ", clean)).strip()
-        return f"HTTP {status}:\n{clean[:4000]}", False
-    return f"أداة غير معروفة: {tool_name}", False
 
 # ==================== محرك التطوير الذاتي الجراحي ====================
 IMPROVE_INTENT_RE = re.compile(
@@ -1686,7 +1745,6 @@ def build_code_outline(path):
 def parse_patch_plan(raw_reply):
     txt = (raw_reply or "").strip()
 
-    # 1) الصيغة الموثوقة والخالية من مشاكل تهريب JSON: XML-style <PATCH>
     patches = []
     for m in re.finditer(r"<PATCH(?:\s+summary=\"([^\"]*)\")?\s*>([\s\S]*?)</PATCH>", txt, re.I):
         summary = (m.group(1) or "تعديل جراحي").strip()
@@ -1708,7 +1766,6 @@ def parse_patch_plan(raw_reply):
             "patches": patches,
         }
 
-    # 2) احتياطي متسامح لـ JSON (يزيل أسوار Markdown ويتعامل مع المحارف الخاصة)
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.M).strip()
     m_json = re.search(r"\{[\s\S]*\}", cleaned)
     if not m_json:
@@ -1717,7 +1774,6 @@ def parse_patch_plan(raw_reply):
     try:
         return json.loads(j_str, strict=False)
     except Exception:
-        # محاولة إصلاح فواصل الأسطر غير المهربة داخل النصوص
         repaired = re.sub(r'(?<!\\)\r?\n', r'\\n', j_str)
         try:
             return json.loads(repaired, strict=False)
@@ -1734,7 +1790,6 @@ def apply_surgical_patches(file_path, patches):
         if not search_txt or replace_txt is None:
             continue
         if search_txt not in content:
-            # محاولة مطابقة مرنة بتجاهل المسافات الزائدة في البداية والنهاية
             stripped = search_txt.strip("\n")
             if stripped and stripped in content:
                 search_txt = stripped
@@ -1832,13 +1887,29 @@ def connect_ws():
 def is_image_name(name):
     return bool(name) and os.path.splitext(name.lower())[1] in IMAGE_EXTS
 
+def detect_media_kind(path):
+    ext = os.path.splitext(path.lower())[1]
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in AUDIO_EXTS:
+        return "voice"
+    return "file"
+
 def resolve_file_path(rel_or_abs):
     if not rel_or_abs:
         return None
-    candidates = [rel_or_abs] if os.path.isabs(rel_or_abs) else [os.path.join(FILES_DIR, rel_or_abs), rel_or_abs]
+    exp = os.path.expanduser(rel_or_abs)
+    candidates = [exp] if os.path.isabs(exp) else [
+        os.path.join(FILES_DIR, exp),
+        os.path.join(PROJECTS_DIR, exp),
+        os.path.join(APP_HOME, exp),
+        exp,
+    ]
     for p in candidates:
         if os.path.isfile(p) and os.path.getsize(p) > 0:
-            return p
+            return os.path.abspath(p)
     return None
 
 def extract_target(chat_info):
@@ -1866,16 +1937,19 @@ def welcome_text(cfg):
         f"🤖 *المحرك النشط:* {prov_str}\n\n"
         "*ما الذي يمكنني فعله لك؟*\n"
         "• 💬 دردشة ذكية وسريعة مع خطوات تقدم حية ⏳.\n"
+        "• 📁 *إرسال واستلام كافة الملفات والوسائط والمستندات* (صور، فيديو، صوت، PDF، كود، أرشيف ZIP) للعمل على المشاريع الكبيرة.\n"
         "• 💻 تنفيذ أوامر النظام وفحص الجهاز مباشرة (جرّب: `اعطني معلومات جهازي`).\n"
-        "• 🖼️ تحليل الصور المرفقة بذكاء.\n"
         "• 🧩 *تطوير نفسي من الدردشة!* اطلب مني مثلاً: «طور نفسك بإضافة ميزة كذا» وسأعدل المطلوب جراحياً بأمان.\n"
         "• 🛡️ حماية ذكية تطلب تأكيدك الواعي قبل أي أمر خطير.\n\n"
         "*الأوامر السريعة (تعمل دائماً حتى بدون AI):*\n"
+        "• `/send <مسار> [| وصف]` — إرسال ملف أو وسائط مباشرة إلى الدردشة\n"
+        "• `/files` — عرض أحدث الملفات المستلمة ومجلد المشاريع\n"
         "• `/sysinfo` — عرض معلومات الجهاز والنظام فوراً\n"
         "• `/exec <الأمر>` — تنفيذ أمر نظام مباشرة على جهازك\n"
         "• `/add` — إضافة API أو لصق كود `curl` (OpenAI / Anthropic / Gemini / Custom)\n"
         "• `/providers` — عرض أو تبديل المزودات المحفوظة\n"
-        "• `/rename` — تغيير اسم الوكيل ووصفه داخل SimpleX\n"
+        "• `/rename` — تغيير اسم الوكيل (أو الاسم والوصف) داخل SimpleX\n"
+        "• `/rebio` — تغيير وصف (Bio) الوكيل داخل SimpleX Chat\n"
         "• `/rephoto` — إعادة تعيين/تغيير صورة الوكيل داخل SimpleX Chat\n"
         "• `/backup` — أخذ نسخة احتياطية فورية (تحذف النسخ السابقة وتبقي نسخة النظام)\n"
         "• `/restore` — استعادة آخر نسخة لك (أو نسخة النظام)\n"
@@ -1885,11 +1959,13 @@ def welcome_text(cfg):
         "• `/models` — عرض النماذج الحية المتاحة\n"
         "• `/new` — مسح ذاكرة المحادثة والبدء من جديد\n"
         "• `/help` — عرض هذه التعليمات\n\n"
-        "أرسل سؤالك أو أمرك الآن! 🚀"
+        "أرسل سؤالك أو ملفات مشروعك الآن! 🚀"
     )
 
 # ==================== الحلقة الرئيسية للوكيل ====================
 def main():
+    os.makedirs(PROJECTS_DIR, exist_ok=True)
+    os.makedirs(FILES_DIR, exist_ok=True)
     ensure_system_backup()
     ws_lock = threading.Lock()
     ws_ref = [connect_ws()]
@@ -2005,6 +2081,108 @@ def main():
             last_id = send_text_msg(target, ch, live=False)
         return last_id
 
+    def send_file_msg(target, file_path, caption="", media_type=None):
+        if not target:
+            return False, "وجهة المحادثة غير صالحة."
+        abs_path = resolve_file_path(file_path)
+        if not abs_path:
+            return False, f"الملف غير موجود أو فارغ: {file_path}"
+
+        prefix = chat_prefix(target)
+        kind = media_type or detect_media_kind(abs_path)
+
+        def build_payload(use_path, k):
+            mc = {"type": k, "text": caption or ""}
+            if k == "image":
+                try:
+                    with open(use_path, "rb") as f:
+                        raw = f.read()
+                    mc["image"] = prepare_image_data_url(raw_bytes=raw, filename=use_path, max_bytes=AVATAR_MAX_BYTES)
+                except Exception:
+                    mc["type"] = "file"
+            return json.dumps([{"filePath": use_path, "msgContent": mc}], ensure_ascii=False)
+
+        res = send_cmd(f"/_send {prefix} json {build_payload(abs_path, kind)}", timeout=45)
+        if res.get("type") != "chatCmdError":
+            return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
+
+        if kind != "file":
+            res2 = send_cmd(f"/_send {prefix} json {build_payload(abs_path, 'file')}", timeout=45)
+            if res2.get("type") != "chatCmdError":
+                return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
+
+        staged_path = os.path.join(FILES_DIR, f"out_{int(time.time())}_{os.path.basename(abs_path)}")
+        try:
+            if os.path.dirname(abs_path) != os.path.abspath(FILES_DIR):
+                shutil.copy2(abs_path, staged_path)
+                res3 = send_cmd(f"/_send {prefix} json {build_payload(staged_path, 'file')}", timeout=45)
+                if res3.get("type") != "chatCmdError":
+                    return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
+        except Exception:
+            pass
+
+        res4 = send_cmd(f"/f {prefix} {abs_path}", timeout=45)
+        if res4.get("type") not in ("chatCmdError", "timeout", "disconnected"):
+            if caption:
+                send_text_msg(target, caption, live=False)
+            return True, f"تم إرسال `{os.path.basename(abs_path)}` بنجاح."
+
+        return False, f"تعذر إرسال الملف عبر SimpleX: {res}"
+
+    def execute_agent_tool(tool_name, args, target=None):
+        name = (tool_name or "").strip().lower()
+        args = args if isinstance(args, dict) else {}
+        if name == "system_info":
+            return collect_device_info(), False
+        if name == "run_shell":
+            cmd = str(args.get("command") or "").strip()
+            ok_run, out = execute_shell_safe(cmd, timeout=30)
+            if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
+                return out, True
+            return out, False
+        if name == "read_file":
+            raw_p = str(args.get("path") or "").strip()
+            path = resolve_file_path(raw_p) or os.path.expanduser(raw_p)
+            if not path or not os.path.isfile(path):
+                return f"الملف غير موجود: {raw_p}", False
+            if check_dangerous_intent(path):
+                return f"BLOCKED_DANGEROUS:الوصول إلى ملف حساس ({path})", True
+            s = int(args.get("start_line") or 1)
+            e = int(args.get("end_line") or 200)
+            txt, tot = read_numbered_lines(path, s, e)
+            return f"({tot} سطر إجمالي)\n{txt[:6000]}", False
+        if name == "write_file":
+            raw_p = str(args.get("path") or "").strip()
+            path = os.path.expanduser(raw_p)
+            if path and not os.path.isabs(path):
+                path = os.path.join(PROJECTS_DIR, path)
+            content = str(args.get("content") or "")
+            if not path:
+                return "المسار غير محدد.", False
+            if check_dangerous_intent(f"tee {path}") or os.path.abspath(path) in (os.path.abspath(STATE_FILE), os.path.abspath(__file__)):
+                return f"BLOCKED_DANGEROUS:كتابة في ملف حساس ({path})", True
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            return f"تمت كتابة {len(content)} حرف في {path} بنجاح.", False
+        if name == "send_file":
+            if not target:
+                return "لا توجد وجهة محادثة نشطة لإرسال الملف.", False
+            raw_p = str(args.get("path") or "").strip()
+            caption = str(args.get("caption") or "").strip()
+            ok_s, msg_s = send_file_msg(target, raw_p, caption=caption)
+            return msg_s, False
+        if name == "web_fetch":
+            url = str(args.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                return "الرابط غير صالح.", False
+            status, body = http_request_raw(url, "GET", {"User-Agent": BROWSER_UA}, timeout=20)
+            clean = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", body, flags=re.I)
+            clean = re.sub(r"<[^>]+>", " ", clean)
+            clean = html_mod.unescape(re.sub(r"\s+", " ", clean)).strip()
+            return f"HTTP {status}:\n{clean[:4000]}", False
+        return f"أداة غير معروفة: {tool_name}", False
+
     def update_text_msg(target, item_id, text, live=True):
         if not target or item_id is None:
             return False
@@ -2079,7 +2257,7 @@ def main():
             self.last_text = ""
             self.last_ts = 0.0
             self.can_update = True
-            self.steps = []  # قائمة من [status_icon, text]
+            self.steps = []
             self.streaming_started = False
 
         def _render_steps(self):
@@ -2170,7 +2348,6 @@ def main():
     def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prompt=None, max_tokens=4096, allow_stream=True):
         sys_p = system_prompt if system_prompt is not None else build_system_prompt(cfg)
         prov = cfg.get("active_provider")
-        fallback_notice = ""
 
         if prov and prov.get("api_key"):
             if bubble:
@@ -2190,6 +2367,8 @@ def main():
                 )
                 if bubble:
                     bubble.push_step("تعذر المزود الأساسي — التحويل إلى Ai H الاحتياطي...")
+        else:
+            fallback_notice = ""
 
         model_list = build_gemma4_trial_list(need_vision)
         if not model_list:
@@ -2308,7 +2487,6 @@ def main():
             try:
                 applied = apply_surgical_patches(__file__, patches)
             except Exception as patch_err:
-                # محاولة تصحيح ذاتي تلقائية لمرة واحدة إذا تعذرت مطابقة سطر
                 bubble.push_step("إعادة ضبط مطابقة الأسطر تلقائياً...")
                 fix_prompt = (
                     f"فشل تطبيق التعديل بسبب: {patch_err}\n"
@@ -2406,6 +2584,25 @@ def main():
                 bubble.finish(format_user_error("تعذر تحديث الصورة", e))
             return True
 
+        if mode == "awaiting_bio":
+            new_bio = text.strip()
+            if not new_bio:
+                send_text_msg(target, "📝 أرسل الآن *الوصف الجديد* للوكيل (أو أرسل `/cancel` للإلغاء).", live=False)
+                return True
+            interactive_state.pop(target, None)
+            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث وصف الوكيل...*")
+            bubble.start("تحديث الوصف في SimpleX Chat...")
+            ok_p, err_p = update_simplex_profile(bio=new_bio)
+            if not ok_p:
+                bubble.finish(format_user_error("تعذر تحديث الوصف", RuntimeError(err_p)))
+                return True
+            cfg = load_config()
+            cfg["bot_bio"] = new_bio
+            save_config(cfg)
+            bubble.finish(f"🎉 *تم تحديث وصف الوكيل بنجاح!*\n• 📝 *الوصف الجديد:* {new_bio}")
+            react_msg(target, item_id, "✅", add=True)
+            return True
+
         if mode == "add_wizard":
             step = st.get("step")
             data = st.get("data", {})
@@ -2484,6 +2681,43 @@ def main():
         if cmd in ("/start", "/help"):
             react_msg(target, item_id, "👍", add=True)
             send_long_reply(target, welcome_text(cfg))
+            return True
+
+        if cmd in ("/send", "/sendfile", "/getfile"):
+            if not rest:
+                send_text_msg(target, "📤 أرسل مسار الملف هكذا:\n`/send /path/to/file.pdf`\nأو مع وصف:\n`/send report.zip | نسخة المشروع النهائية`", live=False)
+                return True
+            if "|" in rest:
+                fpath_arg, cap_arg = [x.strip() for x in rest.split("|", 1)]
+            else:
+                fpath_arg, cap_arg = rest.strip(), ""
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="📤 *جارٍ إرسال الملف...*")
+            bubble.start(f"تجهيز وإرسال: `{os.path.basename(fpath_arg)}`")
+            ok_s, msg_s = send_file_msg(target, fpath_arg, caption=cap_arg)
+            bubble.finish(f"{'✅' if ok_s else '❌'} {msg_s}")
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "✅" if ok_s else "😢", add=True)
+            return True
+
+        if cmd == "/files":
+            lines = [f"📂 *مجلد المشاريع:* `{PROJECTS_DIR}`", f"📁 *مجلد SimpleX:* `{FILES_DIR}`\n"]
+            found = []
+            for d in (PROJECTS_DIR, FILES_DIR):
+                if os.path.isdir(d):
+                    for fn in os.listdir(d):
+                        fp = os.path.join(d, fn)
+                        if os.path.isfile(fp):
+                            found.append((os.path.getmtime(fp), fn, os.path.getsize(fp), fp))
+            found.sort(reverse=True)
+            if not found:
+                lines.append("_(لا توجد ملفات محفوظة حالياً.)_")
+            else:
+                lines.append(f"*أحدث الملفات ({min(len(found), 20)} من {len(found)}):*")
+                for _, fn, sz, fp in found[:20]:
+                    lines.append(f"• `{fn}` ({human_size(sz)}) — `{fp}`")
+                lines.append("\n💡 _استخدم `/send <المسار>` لإرسال أي ملف إلى الدردشة._")
+            send_long_reply(target, "\n".join(lines))
             return True
 
         if cmd == "/sysinfo":
@@ -2651,6 +2885,33 @@ def main():
             react_msg(target, item_id, "✅", add=True)
             return True
 
+        if cmd in ("/rebio", "/bio", "/desc", "/setbio"):
+            if not rest:
+                interactive_state[target] = {"mode": "awaiting_bio"}
+                cur_bio = cfg.get("bot_bio") or "غير محدد"
+                send_text_msg(
+                    target,
+                    f"📝 *تعديل وصف الوكيل (Bio)*\n"
+                    f"• الوصف الحالي: _{cur_bio}_\n\n"
+                    "أرسل الآن **الوصف الجديد** مباشرة (أو أرسل `/cancel` للإلغاء):",
+                    live=False,
+                )
+                return True
+            react_msg(target, item_id, "⏳", add=True)
+            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث وصف الوكيل...*")
+            bubble.start("تحديث الوصف في SimpleX Chat...")
+            ok_p, err_p = update_simplex_profile(bio=rest)
+            if not ok_p:
+                bubble.finish(format_user_error("تعذر تحديث الوصف في SimpleX", RuntimeError(err_p)))
+                react_msg(target, item_id, "⏳", add=False)
+                return True
+            cfg["bot_bio"] = rest
+            save_config(cfg)
+            bubble.finish(f"🎉 *تم تحديث وصف الوكيل بنجاح!*\n• 📝 *الوصف الجديد:* {rest}")
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "✅", add=True)
+            return True
+
         if cmd in ("/rephoto", "/avatar"):
             if image_bytes is not None or inline_data_url is not None:
                 react_msg(target, item_id, "⏳", add=True)
@@ -2793,8 +3054,14 @@ def main():
         with history_lock:
             return list(chat_histories.get(target) or [])
 
-    def append_history(target, user_text, assistant_text, had_image=False):
-        u_txt = (f"[صورة] {user_text}".strip() if had_image else user_text) or "[صورة]"
+    def append_history(target, user_text, assistant_text, had_image=False, file_note=""):
+        if file_note:
+            u_txt = f"[{file_note}] {user_text}".strip()
+        elif had_image:
+            u_txt = f"[صورة] {user_text}".strip()
+        else:
+            u_txt = user_text
+        u_txt = u_txt or "[ملف]"
         with history_lock:
             hist = list(chat_histories.get(target) or [])
             hist.append({"role": "user", "content": u_txt[:1500]})
@@ -2805,8 +3072,7 @@ def main():
         save_histories()
 
     # ==================== معالجة المحادثة والذكاء الاصطناعي والأدوات ====================
-    def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None):
-        # 1) فحص التأكيدات المعلقة للأوامر الخطيرة أولاً
+    def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None):
         conf = pending_confirmations.get(target)
         if conf:
             if time.time() > conf["expires"]:
@@ -2846,9 +3112,9 @@ def main():
                 return
 
         has_img = (image_bytes is not None or inline_data_url is not None)
+        has_file = (attached_file is not None)
 
-        # 2) مسارات التنفيذ المباشر الفوري بدون انتظار الذكاء الاصطناعي
-        if not has_img:
+        if not has_img and not has_file:
             if DEVICE_INFO_INTENT_RE.match(text.strip()):
                 react_msg(target, item_id, "⏳", add=True)
                 bubble = LiveBubble(target, header="⏳ *جارٍ جمع معلومات جهازك...*")
@@ -2890,12 +3156,17 @@ def main():
                 handle_self_improve(target, item_id, text)
                 return
 
-        # 3) حلقة الذكاء الاصطناعي مع الساعة الرملية ⏳ والأدوات المتعددة
         react_msg(target, item_id, "⏳", add=True)
         bubble = LiveBubble(target, header="⏳ *جارٍ العمل على طلبك...*")
-        bubble.start("استلام الصورة وتجهيزها..." if has_img else "فهم الطلب وتحليل السياق...")
+        if has_img:
+            bubble.start("استلام الصورة وتجهيزها...")
+        elif has_file:
+            bubble.start(f"استلام الملف `{attached_file['name']}` وقراءة محتواه...")
+        else:
+            bubble.start("فهم الطلب وتحليل السياق...")
 
         cfg = load_config()
+        file_note = ""
         try:
             img_url = None
             if has_img:
@@ -2909,6 +3180,16 @@ def main():
                     {"type": "text", "text": text or "صف هذه الصورة بدقة وبطريقة ممتعة."},
                     {"type": "image_url", "image_url": {"url": img_url}},
                 ]
+            elif has_file:
+                fpath = attached_file["path"]
+                fname = attached_file["name"]
+                file_note = f"ملف مرفق: {fname} ({fpath})"
+                preview = extract_file_preview(fpath)
+                prompt_head = text or "استلمتُ هذا الملف من المستخدم. لخّص محتواه باحترافية وأخبره أنك جاهز للعمل عليه أو تعديله أو دمجه في مشروع."
+                user_content = (
+                    f"{prompt_head}\n\n"
+                    f"[معلومات الملف المستلم]\n{preview}"
+                )
             else:
                 user_content = text
 
@@ -2941,7 +3222,7 @@ def main():
                     t_args = {"command": t_raw_args} if t_name == "run_shell" else {}
 
                 bubble.push_step(f"تنفيذ أداة النظام: `{t_name}`...")
-                tool_out, blocked = execute_agent_tool(t_name, t_args)
+                tool_out, blocked = execute_agent_tool(t_name, t_args, target=target)
                 if blocked:
                     reason = tool_out.split(":", 1)[1] if ":" in tool_out else tool_out
                     bubble.finish(f"🛡️ *تم إيقاف أداة حساسة تلقائياً:* {reason}\nاستخدم `/exec` للتأكيد اليدوي إذا كنت متأكداً.")
@@ -2959,7 +3240,7 @@ def main():
                 react_msg(target, item_id, "⏳", add=False)
                 return
 
-            append_history(target, text, final_reply, had_image=need_vision)
+            append_history(target, text, final_reply, had_image=need_vision, file_note=file_note)
             final_msg = f"{fallback_notice}{final_reply}\n\n—\n⚡ _{used_label}_"
             bubble.finish(final_msg)
             react_msg(target, item_id, "⏳", add=False)
@@ -3014,6 +3295,14 @@ def main():
             return
         executor.submit(run_ai_job, target, item_id, text, image_bytes, filename, inline_data_url)
 
+    def dispatch_incoming_file(target, item_id, text, full_path, file_name, mtype):
+        attached = {
+            "path": full_path,
+            "name": file_name or os.path.basename(full_path),
+            "mtype": mtype,
+        }
+        executor.submit(run_ai_job, target, item_id, text, None, file_name, None, attached)
+
     def process_chat_item(achat):
         ci = achat.get("chatItem") or achat
         cdir = (ci.get("chatDir") or {}).get("type")
@@ -3035,29 +3324,46 @@ def main():
         rel_path = (file_obj.get("fileSource") or {}).get("filePath") or ""
         inline_img = mc.get("image") if (mtype == "image" and isinstance(mc.get("image"), str) and mc.get("image").startswith("data:image/")) else None
         is_img = (mtype == "image") or (mtype == "file" and is_image_name(file_name or rel_path))
+        is_media_or_file = is_img or (mtype in ("file", "video", "voice")) or (file_id is not None)
 
-        if is_img:
+        if is_media_or_file:
             full_path = resolve_file_path(rel_path)
             if full_path:
-                if not mark_seen(item_id): return
-                try:
-                    with open(full_path, "rb") as f: img_bytes = f.read()
-                    dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
+                if not mark_seen(item_id):
                     return
-                except Exception:
-                    if inline_img:
-                        dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
+                if is_img:
+                    try:
+                        with open(full_path, "rb") as f:
+                            img_bytes = f.read()
+                        dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
                         return
+                    except Exception:
+                        if inline_img:
+                            dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
+                            return
+                dispatch_incoming_file(target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype or "file")
+                return
+
             if file_id is not None:
                 with state_lock:
                     if file_id not in pending_files:
-                        pending_files[file_id] = {"target": target, "text": text, "inline": inline_img, "name": file_name or rel_path, "item_id": item_id}
+                        pending_files[file_id] = {
+                            "target": target,
+                            "text": text,
+                            "inline": inline_img,
+                            "name": file_name or rel_path,
+                            "mtype": mtype or ("image" if is_img else "file"),
+                            "is_img": is_img,
+                            "item_id": item_id,
+                        }
                 request_file_receive(file_id)
-                if inline_img:
+                if is_img and inline_img:
                     schedule_inline_fallback(file_id)
                 return
-            if inline_img:
-                if not mark_seen(item_id): return
+
+            if is_img and inline_img:
+                if not mark_seen(item_id):
+                    return
                 dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
                 return
 
@@ -3068,7 +3374,9 @@ def main():
                 cmd0 = text.split()[0].lower()
                 if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
                             "/backup", "/restore", "/restoresys", "/add", "/rename",
+                            "/rebio", "/bio", "/desc", "/setbio",
                             "/rephoto", "/avatar", "/mood", "/providers",
+                            "/send", "/sendfile", "/getfile", "/files",
                             "/sysinfo", "/exec", "/improve", "/evolve", "/cancel"):
                     executor.submit(handle_bot_command, target, item_id, text)
                     return
@@ -3141,27 +3449,33 @@ def main():
                 entry = pending_files.pop(file_id, None)
                 receive_requested.discard(file_id)
             mc = (ci.get("content") or {}).get("msgContent") or {}
-            mtype = mc.get("type")
+            mtype = (entry and entry.get("mtype")) or mc.get("type") or "file"
             target = (entry and entry["target"]) or extract_target(achat.get("chatInfo"))
             text = (entry and entry["text"]) if entry else (mc.get("text") or "").strip()
             item_id = (entry and entry.get("item_id")) or ((ci.get("meta") or {}).get("itemId")) or ci.get("id")
             inline_img = (entry and entry.get("inline")) or (mc.get("image") if (mtype == "image" and isinstance(mc.get("image"), str) and mc.get("image").startswith("data:image/")) else None)
-            if not ((entry is not None) or (mtype == "image") or is_image_name(file_name or rel_path)) or not is_authorized_target(target):
+            is_img = (entry and entry.get("is_img")) or (mtype == "image") or is_image_name(file_name or rel_path)
+            if not is_authorized_target(target):
                 return
             if not mark_seen(item_id):
                 return
             full_path = resolve_file_path(rel_path)
             if full_path:
-                try:
-                    with open(full_path, "rb") as f: img_bytes = f.read()
-                    dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
+                if is_img:
+                    try:
+                        with open(full_path, "rb") as f:
+                            img_bytes = f.read()
+                        dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
+                        return
+                    except Exception:
+                        pass
+                else:
+                    dispatch_incoming_file(target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype)
                     return
-                except Exception:
-                    pass
-            if inline_img:
+            if is_img and inline_img:
                 dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
             else:
-                send_text_msg(target, "❌ تعذر قراءة ملف الصورة المستلم.", live=False)
+                send_text_msg(target, "❌ تعذر قراءة الملف المستلم من القرص.", live=False)
 
     def reader_loop():
         while True:
