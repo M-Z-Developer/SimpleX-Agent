@@ -697,6 +697,8 @@ TOOLS_SYSTEM_INSTRUCTIONS = """
 قواعد مهمة:
 - قبل تنفيذ أي مهمة تحتمل عدة خيارات أو طرق (مثل ربط خدمة خارجية أو بناء مشروع بعدة خيارات)، اعرض الخيارات بإيجاز للمستخدم أولاً ليختار المحدد (مثال: «هل أربطك بتيليجرام عبر Bot أم ApiKey أم Web App؟»).
 - نفّذ فوراً بالأدوات دون تخمين. بعد `<TOOL_RESULT>` أجب باختصار ووضوح.
+- التزم حصراً بصيغة `<TOOL_CALL name="...">...</TOOL_CALL>` ولا تستخدم صيغة DSML.
+- لا تذكر أبداً أسماء الأدوات البرمجية أو الوسوم الداخلية للمستخدم (مثل `web_fetch` أو `run_shell` أو `TOOL_CALL`).
 """
 
 def build_system_prompt(cfg, with_tools=True, cwd=None):
@@ -747,6 +749,80 @@ def classify_user_intent(text, cfg, summary=""):
         return "0"
     except Exception:
         return "1"
+
+TOOL_TAG_PREFIX_RE = re.compile(
+    r"<(?:(?:TOOL_CALL|tool_call|function_calls|invoke)\b|[｜|]\s*DSML\s*[｜|])",
+    re.I,
+)
+
+def parse_tool_call(reply):
+    txt = reply or ""
+    # 1) Standard <TOOL_CALL name="...">...</TOOL_CALL>
+    m = re.search(r'<TOOL_CALL\s+name="([^"]+)"\s*>\s*([\s\S]*?)\s*</TOOL_CALL>', txt, re.I)
+    if m:
+        t_name = m.group(1).strip()
+        raw_args = re.sub(r"^```(?:json)?\s*|\s*```$", "", m.group(2).strip(), flags=re.M).strip()
+        try:
+            t_args = json.loads(raw_args, strict=False) if raw_args else {}
+        except Exception:
+            t_args = {"command": raw_args} if t_name == "run_shell" else {}
+        return t_name, t_args
+
+    # 2) DeepSeek DSML: <｜DSML｜ invoke name="..."> <｜DSML｜ parameter name="k">v</｜DSML｜ parameter> ...
+    m_dsml = re.search(
+        r'<[｜|]\s*DSML\s*[｜|]\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)</[｜|]\s*DSML\s*[｜|]\s*invoke>',
+        txt,
+        re.I,
+    )
+    if m_dsml:
+        t_name = m_dsml.group(1).strip()
+        inner = m_dsml.group(2)
+        t_args = {}
+        for pm in re.finditer(
+            r'<[｜|]\s*DSML\s*[｜|]\s*parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)</[｜|]\s*DSML\s*[｜|]\s*parameter>',
+            inner,
+            re.I,
+        ):
+            t_args[pm.group(1).strip()] = pm.group(2).strip()
+        return t_name, t_args
+
+    # 3) Qwen / Hermes <tool_call>{"name": ..., "arguments": ...}</tool_call>
+    m_qwen = re.search(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", txt, re.I)
+    if m_qwen:
+        raw_j = re.sub(r"^```(?:json)?\s*|\s*```$", "", m_qwen.group(1).strip(), flags=re.M).strip()
+        try:
+            obj = json.loads(raw_j, strict=False)
+            if isinstance(obj, dict) and obj.get("name"):
+                args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
+                if isinstance(args, str):
+                    try: args = json.loads(args, strict=False)
+                    except Exception: args = {"command": args} if obj["name"] == "run_shell" else {}
+                return str(obj["name"]).strip(), args if isinstance(args, dict) else {}
+        except Exception:
+            pass
+
+    # 4) Generic <invoke name="..."> <parameter name="...">...</parameter> </invoke>
+    m_inv = re.search(r'<invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)</invoke>', txt, re.I)
+    if m_inv:
+        t_name = m_inv.group(1).strip()
+        inner = m_inv.group(2)
+        t_args = {}
+        for pm in re.finditer(r'<parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)</parameter>', inner, re.I):
+            t_args[pm.group(1).strip()] = pm.group(2).strip()
+        return t_name, t_args
+
+    return None, None
+
+def strip_tool_markup(text):
+    t = text or ""
+    t = re.sub(r"<TOOL_CALL\b[\s\S]*?</TOOL_CALL>", "", t, flags=re.I)
+    t = re.sub(r"<tool_call\b[\s\S]*?</tool_call>", "", t, flags=re.I)
+    t = re.sub(r"<[｜|]\s*DSML\s*[｜|]\s*calls>[\s\S]*?</[｜|]\s*DSML\s*[｜|]\s*calls>", "", t, flags=re.I)
+    t = re.sub(r"<[｜|]\s*DSML\s*[｜|]\s*invoke\b[\s\S]*?</[｜|]\s*DSML\s*[｜|]\s*invoke>", "", t, flags=re.I)
+    t = re.sub(r"<function_calls>[\s\S]*?</function_calls>", "", t, flags=re.I)
+    t = re.sub(r"<invoke\b[\s\S]*?</invoke>", "", t, flags=re.I)
+    t = re.sub(r"</?(?:[｜|]\s*DSML\s*[｜|][^>]*|TOOL_CALL[^>]*|tool_call|function_calls|invoke[^>]*|parameter[^>]*)>", "", t, flags=re.I)
+    return t.strip()
 
 # ==================== الأخطاء المخصصة ====================
 class AIError(Exception):
@@ -2383,9 +2459,13 @@ def main():
                 self.last_ts = now
 
         def stream_partial(self, partial_text):
-            if not partial_text or "<TOOL_CALL" in partial_text:
+            if not partial_text:
                 return
-            display = partial_text[:MAX_MSG_CHARS - 20] + " ▍"
+            m_tag = TOOL_TAG_PREFIX_RE.search(partial_text)
+            clean_part = partial_text[:m_tag.start()].strip() if m_tag else partial_text
+            if not clean_part:
+                return
+            display = clean_part[:MAX_MSG_CHARS - 20] + " ▍"
             with self.lock:
                 if not self.can_update or self.msg_id is None:
                     return
@@ -3459,17 +3539,10 @@ def main():
                     if fn:
                         fallback_notice = fn
 
-                    tc_match = re.search(r'<TOOL_CALL\s+name="([^"]+)"\s*>\s*([\s\S]*?)\s*</TOOL_CALL>', reply or "", re.I)
-                    if not tc_match:
-                        final_reply = reply
+                    t_name, t_args = parse_tool_call(reply)
+                    if not t_name:
+                        final_reply = strip_tool_markup(reply)
                         break
-
-                    t_name = tc_match.group(1).strip()
-                    t_raw_args = tc_match.group(2).strip()
-                    try:
-                        t_args = json.loads(t_raw_args, strict=False) if t_raw_args else {}
-                    except Exception:
-                        t_args = {"command": t_raw_args} if t_name == "run_shell" else {}
 
                     bubble.push_step(f"تنفيذ أداة: `{t_name}`...")
                     tool_out, blocked = execute_agent_tool(t_name, t_args, target=target)
@@ -3511,6 +3584,7 @@ def main():
                     sys_task = build_system_prompt(cfg, with_tools=True, cwd=get_target_cwd(target))
                     bubble.push_step("صياغة النتيجة...")
 
+            final_reply = strip_tool_markup(final_reply)
             if not final_reply:
                 bubble.finish("⚠️ لم يصل نص نهائي من النموذج. جرّب مرة أخرى!")
                 react_msg(target, item_id, "⏳", add=False)
