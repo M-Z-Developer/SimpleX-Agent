@@ -3477,7 +3477,24 @@ def execute_agent_tool(tool_name, args, target=None, role="general"):
 
     return f"أداة غير معروفة: {tool_name}", False
 
-# ==================== فقاعة التقدم الحية بالساعة الرملية ⏳ ====================
+HUMAN_TOOL_LABELS = {
+    "system_info": "💻 جارٍ فحص معلومات الجهاز...",
+    "list_dir": "📂 جارٍ استعراض الملفات والمجلدات...",
+    "grep_search": "🔎 جارٍ البحث داخل الملفات...",
+    "read_file": "📖 جارٍ قراءة الملف...",
+    "edit_file": "✏️ جارٍ تعديل الملف...",
+    "write_file": "📝 جارٍ كتابة الملف...",
+    "run_shell": "⚙️ جارٍ تنفيذ العملية على النظام...",
+    "start_bg_job": "🚀 جارٍ تشغيل المهمة في الخلفية...",
+    "job_status": "📊 جارٍ متابعة حالة المهمة...",
+    "stop_job": "🛑 جارٍ إيقاف المهمة...",
+    "web_search": "🌐 جارٍ البحث في الإنترنت...",
+    "web_fetch": "📄 جارٍ قراءة الصفحة من الإنترنت...",
+    "send_file": "📤 جارٍ إرسال الملف...",
+    "send_voice": "🎙️ جارٍ تجهيز الرد الصوتي...",
+}
+
+# ==================== فقاعة التفاعل الحية ====================
 class LiveBubble:
     def __init__(self, target, header="⏳ *جارٍ العمل...*", lazy=False):
         self.target = target
@@ -3488,16 +3505,7 @@ class LiveBubble:
         self.last_text = ""
         self.last_ts = 0.0
         self.can_update = True
-        self.steps = []
         self.streaming_started = False
-
-    def _render_steps(self):
-        if not self.steps:
-            return self.header
-        lines = [self.header, ""]
-        for idx, (icon, label) in enumerate(self.steps, 1):
-            lines.append(f"{icon} {idx}. {label}")
-        return "\n".join(lines)
 
     def _ensure_started_locked(self, text):
         if self.msg_id is None and self.can_update:
@@ -3507,12 +3515,10 @@ class LiveBubble:
             self.can_update = self.msg_id is not None
 
     def start(self, initial_step=None):
+        text = initial_step or self.header
         with self.lock:
-            if initial_step:
-                self.steps = [["⏳", initial_step]]
             if self.lazy:
                 return
-            text = self._render_steps()
             self._ensure_started_locked(text)
 
     def discard(self):
@@ -3523,29 +3529,16 @@ class LiveBubble:
                 self.can_update = False
 
     def push_step(self, label, mark_prev_done=True):
-        with self.lock:
-            if mark_prev_done and self.steps and self.steps[-1][0] == "⏳":
-                self.steps[-1][0] = "✅"
-            self.steps.append(["⏳", label])
-            self._flush_locked(self._render_steps(), force=True)
+        self.set_status(label, force=True)
 
     def mark_last_done(self, suffix=""):
-        with self.lock:
-            if self.steps and self.steps[-1][0] == "⏳":
-                self.steps[-1][0] = "✅"
-                if suffix:
-                    self.steps[-1][1] = f"{self.steps[-1][1]} ({suffix})"
-            self._flush_locked(self._render_steps(), force=True)
+        pass
 
     def set_status(self, text, force=False):
+        if not text:
+            return
         with self.lock:
-            if self.steps:
-                if self.steps[-1][0] == "⏳": self.steps[-1][1] = text
-                else: self.steps.append(["⏳", text])
-                rendered = self._render_steps()
-            else:
-                rendered = text
-            self._flush_locked(rendered, force=force)
+            self._flush_locked(text, force=force)
 
     def _flush_locked(self, text, force=False):
         if not self.can_update or text == self.last_text:
@@ -3556,7 +3549,7 @@ class LiveBubble:
             self._ensure_started_locked(text)
             return
         now = time.time()
-        if not force and (now - self.last_ts < 0.7):
+        if not force and (now - self.last_ts < 0.65):
             return
         if update_text_msg(self.target, self.msg_id, text, live=True):
             self.last_text = text
@@ -3606,7 +3599,7 @@ def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prom
 
     if prov and prov.get("api_key"):
         if bubble:
-            bubble.push_step(f"الاتصال بالمحرك `{prov['name']}`...")
+            bubble.set_status("💭 جارٍ التفكير وتجهيز الرد...")
         t0 = time.time()
         try:
             def _on_delta(partial):
@@ -3643,11 +3636,11 @@ def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prom
 
     horde_msgs = ([{"role": "system", "content": sys_p}] if sys_p else []) + messages
     def on_attempt(idx, total, model_name):
-        if bubble: bubble.set_status(f"التجربة عبر الاحتياطي `{short_name(model_name)}` ({idx}/{total})...", force=True)
+        if bubble: bubble.set_status("💭 جارٍ التفكير وتجهيز الرد...", force=(idx == 1))
     def on_queue(model_name, qpos, wsec):
         if bubble:
-            wt = f" (~{wsec}ث)" if wsec else ""
-            bubble.set_status(f"في طابور Ai H (`{short_name(model_name)}`) — الموقع: `{qpos}`{wt}")
+            wt = f" (حوالي {wsec} ثانية)" if wsec else ""
+            bubble.set_status(f"⏳ الدور في الانتظار{wt}، لحظات وأرد عليك...")
     def on_delta(partial):
         if bubble and allow_stream: bubble.stream_partial(partial)
 
@@ -4468,7 +4461,7 @@ def append_history(target, user_text, assistant_text, had_image=False, file_note
     save_histories()
 
 # ==================== محرك المعالجة والتفكير والأدوات المتعدد ====================
-def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False, from_voice=False, voice_ext=".ogg"):
+def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False, from_voice=False, voice_ext=".ogg", bubble=None):
     conf = pending_confirmations.get(target)
     if conf and not bypass_danger:
         if time.time() > conf["expires"]:
@@ -4539,17 +4532,28 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
 
     tts_mode = ((cfg.get("voice") or {}).get("tts_reply_mode") or "auto").lower()
     want_voice_reply = (tts_mode == "always") or (tts_mode == "auto" and from_voice)
-    react_msg(target, item_id, "⏳", add=True)
-    bubble = LiveBubble(target, header=f"⏳ *{role_prof['label']}*", lazy=True)
-    if has_img: bubble.start("استلام الصورة وتجهيزها...")
-    elif has_file: bubble.start(f"قراءة الملف `{attached_file['name']}`...")
+    react_msg(target, item_id, "👀", add=True)
+    if has_img or has_file:
+        react_msg(target, item_id, "📥", add=False)
+    if bubble is None:
+        bubble = LiveBubble(target, header="💭 جارٍ التفكير...", lazy=False)
+        if has_img:
+            bubble.start("🖼️ تم استلام الصورة، جارٍ فحصها...")
+        elif has_file:
+            bubble.start(f"📎 تم استلام الملف ({attached_file['name']})، جارٍ قراءته...")
+        elif want_voice_reply:
+            bubble.start("💭 جارٍ تجهيز الرد الصوتي...")
+        else:
+            bubble.start("💭 جارٍ التفكير...")
+    else:
+        bubble.set_status("💭 جارٍ التفكير وتجهيز الرد...", force=True)
 
     file_note = ""
     try:
         img_url = None
         if has_img:
             img_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url)
-            bubble.push_step("تحليل تفاصيل الصورة المرفقة...")
+            bubble.set_status("🖼️ جارٍ تحليل تفاصيل الصورة...")
 
         need_vision = bool(img_url)
         history = get_history_copy(target)
@@ -4577,7 +4581,7 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
         for step_i in range(MAX_TOOL_STEPS):
             reply, native_calls, _, fn = invoke_ai_unified(
                 work_messages, cfg,
-                bubble=bubble if (step_i == 0 and not want_voice_reply) else None,
+                bubble=bubble if step_i == 0 else None,
                 need_vision=need_vision,
                 max_tokens=2048,
                 allow_stream=(step_i == 0 and not want_voice_reply),
@@ -4594,7 +4598,7 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
 
             step_results = []
             for t_name, t_args in tool_calls:
-                bubble.push_step(f"تنفيذ: `{t_name}`...")
+                bubble.set_status(HUMAN_TOOL_LABELS.get(t_name, "⚙️ جارٍ العمل على طلبك..."), force=True)
                 tool_out, blocked = execute_agent_tool(t_name, t_args, target=target, role=role)
                 if t_name == "send_voice" and tool_out == "VOICE_SENT_OK":
                     voice_sent_via_tool = True
@@ -4606,9 +4610,8 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                     else:
                         pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + 120, "payload": text}
                     bubble.finish(f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n• *السبب:* {reason}\nللتأكيد أرسل: `{code}`\nللإلغاء: `/cancel`")
-                    react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🛡️", add=True)
+                    react_msg(target, item_id, "👀", add=False); react_msg(target, item_id, "🛡️", add=True)
                     return
-                bubble.mark_last_done("تم")
                 step_results.append(f'<TOOL_RESULT name="{t_name}">\n{tool_out[:2400]}\n</TOOL_RESULT>')
 
             if len(work_messages) > len(ctx_msgs) + 2:
@@ -4620,7 +4623,7 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
             asst_note = reply[:800] if reply else f"[استدعاء أدوات: {', '.join(n for n, _ in tool_calls)}]"
             work_messages.append({"role": "assistant", "content": asst_note})
             work_messages.append({"role": "user", "content": "\n".join(step_results)})
-            bubble.push_step("تحليل النتائج وصياغة الخطوة التالية...")
+            bubble.set_status("💭 جارٍ مراجعة النتائج وصياغة الرد...", force=True)
 
         if not final_reply:
             work_messages.append({"role": "user", "content": "استنفدت خطوات الأدوات المتاحة. قدّم الآن ملخصاً نهائياً واضحاً ومباشراً للمستخدم بناءً على ما توصلت إليه بدون استدعاء أي أداة."})
@@ -4629,14 +4632,15 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
             final_reply = strip_tool_markup(reply_fin)
 
         if not final_reply:
-            bubble.finish("⚠️ لم يصل نص نهائي من النموذج. جرّب مرة أخرى!")
-            react_msg(target, item_id, "⏳", add=False)
+            bubble.finish("⚠️ ما وصلني رد واضح هالمرة، جرّب ترسل مرة ثانية.")
+            react_msg(target, item_id, "👀", add=False)
             return
 
         append_history(target, text, final_reply, had_image=need_vision, file_note=file_note)
         if voice_sent_via_tool:
             bubble.discard()
         elif want_voice_reply:
+            bubble.set_status("🎙️ جارٍ تسجيل الرد الصوتي...", force=True)
             tts_path = synthesize_tts_audio(final_reply, cfg, preferred_ext=voice_ext)
             if tts_path:
                 bubble.discard()
@@ -4647,12 +4651,12 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                 bubble.finish(f"{fallback_notice}{final_reply}")
         else:
             bubble.finish(f"{fallback_notice}{final_reply}")
-        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "👀", add=False)
         react_msg(target, item_id, "✅", add=True)
     except Exception as e:
         log(f"❌ AI error: {e}")
         bubble.finish(format_user_error("تعذر إتمام الرد", e))
-        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "👀", add=False)
         react_msg(target, item_id, "😢", add=True)
 
 # ==================== استقبال الأحداث من SimpleX Chat ====================
@@ -4702,18 +4706,21 @@ def handle_incoming_audio(target, item_id, text, full_path, file_name, mtype):
         attached = {"path": full_path, "name": file_name or os.path.basename(full_path), "mtype": mtype}
         run_ai_job(target, item_id, f"{note} {text}".strip(), None, file_name, None, attached)
         return
-    # Voice note: transcribe silently -> respond naturally as voice + text below
+    # Voice note: immediate reaction + clear human status updates -> reply with voice + text below
     cfg = load_config()
     react_msg(target, item_id, "👂", add=True)
+    bubble = LiveBubble(target, header="🎧 تم استلام رسالتك الصوتية...", lazy=False)
+    bubble.start("🎧 تم استلام رسالتك الصوتية، جارٍ الاستماع إليها...")
     in_ext = os.path.splitext((file_name or full_path).lower())[1] or ".ogg"
     try:
         transcript, _ = transcribe_audio_file(full_path, cfg)
         react_msg(target, item_id, "👂", add=False)
         combined_text = f"{transcript}\n({text})".strip() if text else transcript
-        run_ai_job(target, item_id, combined_text, from_voice=True, voice_ext=in_ext)
+        run_ai_job(target, item_id, combined_text, from_voice=True, voice_ext=in_ext, bubble=bubble)
     except Exception as e:
         react_msg(target, item_id, "👂", add=False)
-        send_text_msg(target, format_user_error("تعذر فهم الرسالة الصوتية", e), live=False)
+        react_msg(target, item_id, "😢", add=True)
+        bubble.finish(format_user_error("تعذر فهم الرسالة الصوتية", e))
 
 def dispatch_incoming_file(target, item_id, text, full_path, file_name, mtype):
     ext = os.path.splitext((file_name or full_path).lower())[1]
@@ -4761,6 +4768,7 @@ def process_chat_item(achat):
             dispatch_incoming_file(target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype or "file")
             return
         if file_id is not None:
+            react_msg(target, item_id, "👂" if mtype == "voice" else "📥", add=True)
             with state_lock:
                 if file_id not in pending_files:
                     pending_files[file_id] = {"target": target, "text": text, "inline": inline_img, "name": file_name or rel_path, "mtype": mtype or ("image" if is_img else "file"), "is_img": is_img, "item_id": item_id}
