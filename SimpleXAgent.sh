@@ -586,6 +586,8 @@ import ast
 import base64
 import collections
 import concurrent.futures
+import difflib
+import xml.etree.ElementTree as ET
 import glob
 import hashlib
 import html as html_mod
@@ -625,6 +627,8 @@ CONFIG_FILE = os.path.join(APP_HOME, "agent_config.json")
 STATE_FILE = os.path.join(APP_HOME, "agent_state.json")
 HIST_FILE = os.path.join(APP_HOME, "chat_histories.json")
 MEMORY_FILE = os.path.join(APP_HOME, "user_memory.json")
+USER_PROFILE_FILE = os.path.join(APP_HOME, "user_profile.json")
+PROJECTS_INDEX_FILE = os.path.join(PROJECTS_DIR, "projects_index.json")
 USAGE_FILE = os.path.join(APP_HOME, "usage_stats.json")
 BACKUP_DIR = os.path.join(APP_HOME, "backups")
 SKILLS_DIR = os.path.join(APP_HOME, "skills")
@@ -658,9 +662,13 @@ BROWSER_UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Ge
 
 STREAM_EDIT_INTERVAL = 0.85
 MAX_MSG_CHARS = 6500
-MAX_HISTORY_MSGS = 16
-MAX_TOOL_STEPS = 12
-SUMMARY_MAX_CHARS = 1200
+MAX_HISTORY_MSGS = 20
+MAX_TOOL_STEPS = 48
+MAX_TOOL_STEPS_GENERAL = 16
+STALL_LIMIT = 4
+CONFIRM_TTL_SEC = 600
+SUMMARY_MAX_CHARS = 1800
+CONFIRM_FILE = os.path.join(APP_HOME, "pending_confirmations.json")
 
 try:
     from PIL import Image as PILImage
@@ -769,6 +777,266 @@ def add_memory_fact(fact_text):
     mem["facts"] = facts[-30:]
     save_user_memory(mem)
 
+# ==================== ملف متطلبات وأسلوب المستخدم الدائم (User Profile) ====================
+user_profile_lock = threading.Lock()
+projects_lock = threading.Lock()
+
+DEFAULT_USER_PROFILE = {
+    "profession": "",
+    "reply_style": "",
+    "language": "",
+    "preferred_stack": [],
+    "rules": [],
+}
+
+def load_user_profile():
+    with user_profile_lock:
+        prof = dict(DEFAULT_USER_PROFILE)
+        if os.path.isfile(USER_PROFILE_FILE):
+            try:
+                with open(USER_PROFILE_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    prof.update(d)
+            except Exception:
+                pass
+        return prof
+
+def save_user_profile(prof):
+    with user_profile_lock:
+        atomic_write_json(USER_PROFILE_FILE, prof, mode=0o600)
+
+def format_user_profile_prompt(prof):
+    lines = []
+    if prof.get("profession"):
+        lines.append(f"• تخصص/خلفية المستخدم: {prof['profession']}")
+    if prof.get("reply_style"):
+        lines.append(f"• أسلوب الرد المطلوب دائماً: {prof['reply_style']}")
+    if prof.get("language"):
+        lines.append(f"• اللغة المفضلة: {prof['language']}")
+    if prof.get("preferred_stack"):
+        lines.append(f"• التقنيات المفضلة: {', '.join(prof['preferred_stack'])}")
+    if prof.get("rules"):
+        lines.append("• قواعد دائمة يجب الالتزام بها في كل رد:")
+        for r in prof["rules"][-15:]:
+            lines.append(f"  - {r}")
+    return "\n".join(lines)
+
+# ==================== إدارة المشاريع المنظمة وخريطة التنفيذ (Execution Map) ====================
+def _load_projects_index():
+    os.makedirs(PROJECTS_DIR, exist_ok=True)
+    if os.path.isfile(PROJECTS_INDEX_FILE):
+        try:
+            with open(PROJECTS_INDEX_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {"seq": 0, "projects": {}, "active_by_target": {}}
+
+def _save_projects_index(idx):
+    os.makedirs(PROJECTS_DIR, exist_ok=True)
+    atomic_write_json(PROJECTS_INDEX_FILE, idx, mode=0o600)
+
+def _slugify_project(name):
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or "project").strip()).strip("_").lower()
+    return (s[:28] if s else "project")
+
+def _sync_project_markdown(proj_dir, pmap):
+    md_path = os.path.join(proj_dir, "PROJECT_MAP.md")
+    lines = [
+        f"# {pmap.get('name')} (`{pmap.get('id')}`)",
+        f"- **الحالة:** {pmap.get('status', 'in_progress')}",
+        f"- **التقنيات:** {', '.join(pmap.get('tech_stack') or []) or 'غير محددة'}",
+        f"- **آخر نقطة توقف:** {pmap.get('last_checkpoint') or 'لا يوجد'}",
+        f"- **آخر تحديث:** {pmap.get('updated_at', '')}",
+        "",
+        "## خريطة التنفيذ (Steps)",
+    ]
+    for st in (pmap.get("steps") or []):
+        mark = "x" if st.get("status") == "done" else ("/" if st.get("status") == "in_progress" else " ")
+        note = f" — _{st['note']}_" if st.get("note") else ""
+        lines.append(f"- [{mark}] #{st.get('id')}: {st.get('title')}{note}")
+    if pmap.get("files"):
+        lines.append("")
+        lines.append("## الملفات المنشأة/المعدلة")
+        for fn in pmap["files"][-50:]:
+            lines.append(f"- `{fn}`")
+    try:
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+def _save_project_map(proj_dir, pmap):
+    pmap["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    map_path = os.path.join(proj_dir, "execution_map.json")
+    atomic_write_json(map_path, pmap, mode=0o600)
+    _sync_project_markdown(proj_dir, pmap)
+
+def get_active_project_for_target(target):
+    if not target:
+        return None
+    tkey = f"{target[0]}:{target[1]}"
+    with projects_lock:
+        idx = _load_projects_index()
+        pid = (idx.get("active_by_target") or {}).get(tkey)
+        if not pid:
+            return None
+        meta = (idx.get("projects") or {}).get(pid)
+        if not meta or not os.path.isdir(meta.get("dir", "")):
+            return None
+        map_path = os.path.join(meta["dir"], "execution_map.json")
+        if os.path.isfile(map_path):
+            try:
+                with open(map_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return meta
+
+def register_file_in_active_project(abs_file_path):
+    ap = os.path.abspath(abs_file_path)
+    cur = os.path.dirname(ap)
+    for _ in range(5):
+        map_path = os.path.join(cur, "execution_map.json")
+        if os.path.isfile(map_path):
+            with projects_lock:
+                try:
+                    with open(map_path, "r", encoding="utf-8") as f:
+                        pmap = json.load(f)
+                    rel = os.path.relpath(ap, cur)
+                    files = pmap.setdefault("files", [])
+                    if rel not in files:
+                        files.append(rel)
+                    _save_project_map(cur, pmap)
+                except Exception:
+                    pass
+            return
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+def handle_project_manager_tool(args, target=None):
+    act = (args.get("action") or "list").strip().lower()
+    tkey = f"{target[0]}:{target[1]}" if target else ""
+    with projects_lock:
+        idx = _load_projects_index()
+
+        if act == "create":
+            name = str(args.get("name") or "New Project").strip()
+            idx["seq"] = int(idx.get("seq") or 0) + 1
+            pid = f"p{idx['seq']:03d}"
+            slug = _slugify_project(args.get("slug") or name)
+            pdir = os.path.join(PROJECTS_DIR, f"{pid}_{slug}")
+            os.makedirs(pdir, exist_ok=True)
+            raw_steps = args.get("steps") or []
+            steps = []
+            for i, s in enumerate(raw_steps, 1):
+                if isinstance(s, dict):
+                    steps.append({"id": i, "title": str(s.get("title") or s), "status": s.get("status", "pending"), "note": str(s.get("note", ""))})
+                else:
+                    steps.append({"id": i, "title": str(s), "status": "pending", "note": ""})
+            pmap = {
+                "id": pid,
+                "name": name,
+                "slug": slug,
+                "dir": pdir,
+                "status": "in_progress",
+                "tech_stack": args.get("tech_stack") if isinstance(args.get("tech_stack"), list) else [],
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "steps": steps,
+                "files": [],
+                "last_checkpoint": str(args.get("checkpoint") or "تم إنشاء المشروع وتهيئة خريطة التنفيذ"),
+            }
+            _save_project_map(pdir, pmap)
+            idx.setdefault("projects", {})[pid] = {"id": pid, "name": name, "dir": pdir, "status": "in_progress"}
+            if tkey:
+                idx.setdefault("active_by_target", {})[tkey] = pid
+                chat_cwds[target] = pdir
+            _save_projects_index(idx)
+            return json.dumps({"ok": True, "project_id": pid, "dir": pdir, "map": pmap}, ensure_ascii=False, indent=2)
+
+        if act == "list":
+            projs = list((idx.get("projects") or {}).values())
+            if not projs:
+                return "لا توجد مشاريع مسجلة في خريطة المشاريع بعد."
+            out = []
+            for meta in projs:
+                mp = os.path.join(meta.get("dir", ""), "execution_map.json")
+                if os.path.isfile(mp):
+                    try:
+                        with open(mp, "r", encoding="utf-8") as f:
+                            pm = json.load(f)
+                        done_c = sum(1 for s in (pm.get("steps") or []) if s.get("status") == "done")
+                        tot_c = len(pm.get("steps") or [])
+                        out.append(f"• `{pm['id']}` — **{pm['name']}** [{pm.get('status')}] ({done_c}/{tot_c} خطوات) | `{pm['dir']}`\n  آخر توقف: {pm.get('last_checkpoint', '-')}")
+                        continue
+                    except Exception:
+                        pass
+                out.append(f"• `{meta['id']}` — **{meta['name']}** | `{meta['dir']}`")
+            return "\n".join(out)
+
+        pid = str(args.get("project_id") or "").strip().lower()
+        if not pid and tkey:
+            pid = (idx.get("active_by_target") or {}).get(tkey, "")
+        meta = (idx.get("projects") or {}).get(pid)
+        if not meta or not os.path.isdir(meta.get("dir", "")):
+            return f"⚠️ لم يتم العثور على المشروع `{pid or 'النشط'}`. استخدم `list` لعرض المشاريع."
+        pdir = meta["dir"]
+        mp = os.path.join(pdir, "execution_map.json")
+        with open(mp, "r", encoding="utf-8") as f:
+            pmap = json.load(f)
+
+        if act == "open":
+            if tkey:
+                idx.setdefault("active_by_target", {})[tkey] = pid
+                chat_cwds[target] = pdir
+                _save_projects_index(idx)
+            return json.dumps({"ok": True, "active_project": pid, "dir": pdir, "map": pmap}, ensure_ascii=False, indent=2)
+
+        if act == "get_map":
+            return json.dumps(pmap, ensure_ascii=False, indent=2)
+
+        if act == "update_step":
+            step_id = args.get("step_id")
+            new_st = str(args.get("status") or "done").strip().lower()
+            note = str(args.get("note") or "").strip()
+            found = False
+            for st in (pmap.get("steps") or []):
+                if str(st.get("id")) == str(step_id) or (args.get("step_title") and args.get("step_title") in st.get("title", "")):
+                    st["status"] = new_st
+                    if note:
+                        st["note"] = note
+                    found = True
+                    break
+            if not found and args.get("step_title"):
+                nid = len(pmap.get("steps") or []) + 1
+                pmap.setdefault("steps", []).append({"id": nid, "title": str(args["step_title"]), "status": new_st, "note": note})
+            if args.get("checkpoint"):
+                pmap["last_checkpoint"] = str(args["checkpoint"])
+            if all(s.get("status") == "done" for s in (pmap.get("steps") or [])) and pmap.get("steps"):
+                pmap["status"] = "completed"
+                meta["status"] = "completed"
+                _save_projects_index(idx)
+            _save_project_map(pdir, pmap)
+            return json.dumps({"ok": True, "map": pmap}, ensure_ascii=False, indent=2)
+
+        if act == "set_checkpoint":
+            pmap["last_checkpoint"] = str(args.get("checkpoint") or "")
+            if args.get("status"):
+                pmap["status"] = str(args["status"])
+                meta["status"] = pmap["status"]
+                _save_projects_index(idx)
+            _save_project_map(pdir, pmap)
+            return f"✅ تم حفظ نقطة التوقف للمشروع `{pid}`: {pmap['last_checkpoint']}"
+
+    return "إجراء project_manager غير معروف."
+
+
 def record_usage(provider_name, latency_ms, input_chars=0, output_chars=0, ok=True):
     with usage_lock:
         stats = {}
@@ -797,7 +1065,7 @@ ROLE_PROFILES = {
         "shell_timeout": 120,
         "allow_pkg_install": True,
         "allow_bg_jobs": True,
-        "tools": ["system_info", "list_dir", "grep_search", "read_file", "edit_file", "write_file", "run_shell", "start_bg_job", "job_status", "stop_job", "web_search", "web_fetch", "send_file", "send_voice", "social_bridge", "apk_toolchain"],
+        "tools": ["system_info", "list_dir", "grep_search", "read_file", "edit_file", "write_file", "run_shell", "start_bg_job", "job_status", "stop_job", "web_search", "web_fetch", "send_file", "send_voice", "social_bridge", "apk_toolchain", "project_manager", "update_user_profile"],
         "prompt": (
             "الدور النشط: مهندس برمجيات ومطور أول (Senior Software & Systems Engineer).\n"
             "• لديك صلاحيات تطوير عليا: تثبيت الحزم والمكتبات (`pip`, `npm`, `cargo`, `apt`)، بناء التطبيقات، تشغيل الخوادم في الخلفية عبر `start_bg_job`، وكتابة الاختبارات وتشغيلها.\n"
@@ -812,7 +1080,7 @@ ROLE_PROFILES = {
         "shell_timeout": 45,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["list_dir", "read_file", "edit_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice"],
+        "tools": ["list_dir", "read_file", "edit_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice", "project_manager", "update_user_profile"],
         "prompt": (
             "الدور النشط: مصمم واجهات وتجربة مستخدم وهوية بصرية (UI/UX & Brand Designer).\n"
             "• ركّز على الجماليات، التباين اللوني، الخطوط، التجاوب (Responsive HTML/CSS/SVG)، وتوليد نماذج أولية أو معالجة الصور وإرسالها للمستخدم عبر `send_file`.\n"
@@ -824,7 +1092,7 @@ ROLE_PROFILES = {
         "shell_timeout": 30,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["web_search", "web_fetch", "read_file", "write_file", "edit_file", "send_file", "send_voice", "social_bridge"],
+        "tools": ["web_search", "web_fetch", "read_file", "write_file", "edit_file", "send_file", "send_voice", "social_bridge", "project_manager", "update_user_profile"],
         "prompt": (
             "الدور النشط: استراتيجي تسويق رقمي وصانع محتوى وتحليل أسواق (Growth & Marketing Strategist).\n"
             "• ركّز على البحث في السوق (`web_search`)، صياغة نصوص إعلانية مقنعة، خطط إطلاق، SEO، وتقارير منظمة بصيغة Markdown أو CSV.\n"
@@ -836,7 +1104,7 @@ ROLE_PROFILES = {
         "shell_timeout": 35,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["system_info", "list_dir", "read_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice", "social_bridge", "apk_toolchain"],
+        "tools": ["system_info", "list_dir", "read_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice", "social_bridge", "apk_toolchain", "project_manager", "update_user_profile"],
         "prompt": (
             "تحدّث بعفوية ودفء كإنسان حقيقي وصديق قريب.\n"
             "• في التحيات والأسئلة البسيطة رد باختصار وود طبيعي بدون قوائم خدمات أو تعريفات آلية."
@@ -942,15 +1210,29 @@ TOOL_DEFS = {
         },
     },
     "edit_file": {
-        "desc": "تعديل جراحي دقيق لملف موجود باستبدال مقطع نصي فريد (أفضل من write_file عند تعديل ملفات قائمة).",
+        "desc": "تعديل جراحي فائق السرعة لملف موجود (يدعم تعديلاً واحداً أو قائمة تعديلات متفرقة `edits` في خطوة واحدة، أو تحديد نطاق أسطر `start_line`/`end_line`).",
         "params": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "مسار الملف"},
-                "search": {"type": "string", "description": "النص الأصلي المطابق حرفياً وفريداً داخل الملف"},
+                "edits": {
+                    "type": "array",
+                    "description": "قائمة تعديلات متفرقة في نفس الملف دفعة واحدة: [{search, replace}]",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "search": {"type": "string"},
+                            "replace": {"type": "string"},
+                        },
+                        "required": ["search", "replace"],
+                    },
+                },
+                "search": {"type": "string", "description": "النص الأصلي (للتعديل المفرد)"},
                 "replace": {"type": "string", "description": "النص الجديد البديل"},
+                "start_line": {"type": "integer", "description": "سطر البداية (اختياري للاستبدال بالنطاق)"},
+                "end_line": {"type": "integer", "description": "سطر النهاية (اختياري للاستبدال بالنطاق)"},
             },
-            "required": ["path", "search", "replace"],
+            "required": ["path"],
         },
     },
     "write_file": {
@@ -1066,6 +1348,40 @@ TOOL_DEFS = {
             "required": ["platform", "action"],
         },
     },
+    "project_manager": {
+        "desc": "إدارة المشاريع المنظمة في مجلد projects/ بمعرّف فريد (ID) وخريطة تنفيذ (execution_map.json) لإكمال أي مشروع لاحقاً عبر المحادثات.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "create | list | open | get_map | update_step | set_checkpoint"},
+                "project_id": {"type": "string", "description": "معرف المشروع مثل p001"},
+                "name": {"type": "string", "description": "اسم المشروع عند الإنشاء"},
+                "slug": {"type": "string", "description": "اسم مختصر إنجليزي للمجلد (اختياري)"},
+                "tech_stack": {"type": "array", "items": {"type": "string"}, "description": "التقنيات المستخدمة"},
+                "steps": {"type": "array", "items": {"type": "string"}, "description": "خطوات خريطة التنفيذ عند الإنشاء"},
+                "step_id": {"type": "integer", "description": "رقم الخطوة للتحديث"},
+                "step_title": {"type": "string", "description": "عنوان الخطوة"},
+                "status": {"type": "string", "description": "pending | in_progress | done | completed"},
+                "note": {"type": "string", "description": "ملاحظة على الخطوة"},
+                "checkpoint": {"type": "string", "description": "ملخص آخر نقطة توقف للإكمال لاحقاً"},
+            },
+            "required": ["action"],
+        },
+    },
+    "update_user_profile": {
+        "desc": "تحديث ملف متطلبات وأسلوب المستخدم الدائم (مثل: مبرمج، يفضل رداً مختصراً، تقنيات مفضلة، قواعد دائمة) ليُطبق في كل المحادثات.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "profession": {"type": "string", "description": "تخصص أو خلفية المستخدم"},
+                "reply_style": {"type": "string", "description": "أسلوب الرد المفضل (مثل: مختصر ومباشر، عملي)"},
+                "language": {"type": "string", "description": "اللغة المفضلة"},
+                "add_rule": {"type": "string", "description": "قاعدة دائمة جديدة تضاف لملف المستخدم"},
+                "add_stack": {"type": "string", "description": "تقنية مفضلة تضاف لملف المستخدم"},
+            },
+            "required": [],
+        },
+    },
     "apk_toolchain": {
         "desc": "فحص بيئة الجهاز وبناء تطبيقات أندرويد بأخف أداة متاحة (مسار مباشر بدون Gradle أو Gradle CLI) وتوقيع APK أو ضغطه ZIP.",
         "params": {
@@ -1098,9 +1414,11 @@ def build_xml_tools_instructions(allowed_tools):
         sig = "{" + ", ".join(f'"{k}": ...' for k in props) + "}"
         lines.append(f"{idx}. `{tname}` `{sig}` — {td['desc']}")
     lines.append(
-        "\nقواعد مهمة:\n"
-        "- قبل تنفيذ مهمة تحتمل عدة طرق أو تقنيات، اعرض الخيارات بإيجاز للمستخدم ليختار المحدد.\n"
-        "- إذا كان الطلب ناقصاً أو غامضاً، اطلب توضيحاً لطيفاً في جملة واحدة ولا تخمّن.\n"
+        "\nقواعد التنفيذ الصارمة:\n"
+        "- إذا كان طلب المستخدم واضحاً، ابدأ التنفيذ بالأدوات فوراً بدون استئذان أو طرح خيارات متكررة، واختر أفضل معيار تقني افتراضي.\n"
+        "- لا تكتب أبداً في ردك 'سأقوم الآن بكتابة كذا...' بدون استدعاء الأداة في نفس الخطوة.\n"
+        "- أنشئ جميع المشاريع داخل مجلد المشاريع `projects/` إلا إذا طلب المستخدم مساراً آخر.\n"
+        "- لتسريع العمل بأقصى درجة: اجمع استدعاءات `write_file` أو `read_file` المستقلة في دفعة واحدة بنفس الخطوة لتُنفذ بالتوازي، واستخدم `edit_file` بقائمة `edits` لتعديل عدة مواضع في ملف واحد دفعة واحدة بدلاً من إعادة كتابته.\n""- إذا استدعيت أداة ونجحت، سجّل في ذهنك ما أُنجز وانتقل للخطوة التالية ولا تكرر فحص نفس المجلد أو الملف بلا سبب.\n"
         "- لا تذكر أبداً أسماء الأدوات البرمجية أو الوسوم الداخلية للمستخدم."
     )
     return "\n".join(lines)
@@ -1169,6 +1487,12 @@ def build_system_prompt(cfg, role="general", with_tools=True, use_xml_tools=True
         "• عند ربط المنصات أو اقتراح الحلول التزم بالترتيب: (1) الأسهل والأسرع للمستخدم البسيط، (2) الخيارات البديلة، (3) التحذير الصريح من المخاطر (مثل حظر الحساب في الطرق غير الرسمية لإنستغرام/فيسبوك/تيك توك) مع طرح البديل الرسمي/الوسيط الآمن قبل اللجوء للحل الخطر كآخر خيار.\n"
         f"المسار الحالي: {cur_dir} | المشاريع: {PROJECTS_DIR} | الملفات: {FILES_DIR}"
     )
+
+    uprof = load_user_profile()
+    uprof_txt = format_user_profile_prompt(uprof)
+    if uprof_txt:
+        parts.append("ملف متطلبات وأسلوب المستخدم الدائم (التزم به دائماً):\n" + uprof_txt)
+    parts.append("• إذا ذكر المستخدم تفضيلاً دائماً عن تخصصه أو أسلوب الرد المفضل (مثلاً: أنا مبرمج، أريد رداً مختصراً)، احفظه فوراً بأداة `update_user_profile`.\n• عند بدء مشروع برمجي/تصميمي جديد، أنشئه أولاً بأداة `project_manager(action=\"create\")` ليكون له ID وخريطة تنفيذ داخل `projects/`، وحدّث خطواته أولاً بأول.")
 
     mem = load_user_memory()
     facts = mem.get("facts") or []
@@ -2118,16 +2442,17 @@ DIRECT_EXEC_INTENT_RE = re.compile(
 )
 
 bg_jobs_lock = threading.Lock()
-bg_jobs = {}  # job_id -> {"id", "name", "cmd", "proc", "log_path", "start_ts"}
+bg_jobs = {}  # job_id -> {"id", "name", "cmd", "proc", "log_path", "start_ts", "target", "auto_resume", "resume_hint", "notified"}
 
-def start_background_job(command, name="task", cwd=None):
+def start_background_job(command, name="task", cwd=None, target=None, auto_resume=True, resume_hint=""):
     cmd = (command or "").strip()
     if not cmd:
         return False, "الأمر فارغ."
     dangers = check_dangerous_intent(cmd)
     if dangers:
         return False, f"BLOCKED_DANGEROUS:{'، '.join(dangers)}"
-    cur_cwd = cwd if (cwd and os.path.isdir(cwd)) else APP_HOME
+    cur_cwd = cwd if (cwd and os.path.isdir(cwd)) else PROJECTS_DIR
+    os.makedirs(cur_cwd, exist_ok=True)
     jid = f"job_{int(time.time()) % 100000}_{random.randint(10, 99)}"
     log_path = os.path.join(APP_HOME, f"{jid}.log")
     lf = open(log_path, "wb")
@@ -2140,8 +2465,58 @@ def start_background_job(command, name="task", cwd=None):
         start_new_session=True,
     )
     with bg_jobs_lock:
-        bg_jobs[jid] = {"id": jid, "name": name or cmd[:30], "cmd": cmd, "proc": proc, "log_path": log_path, "start_ts": time.time(), "fh": lf}
-    return True, f"تم بدء المهمة الخلفية `{jid}` (PID: `{proc.pid}`)\nالسجل: `{log_path}`"
+        bg_jobs[jid] = {
+            "id": jid,
+            "name": name or cmd[:30],
+            "cmd": cmd,
+            "proc": proc,
+            "log_path": log_path,
+            "start_ts": time.time(),
+            "fh": lf,
+            "target": target,
+            "auto_resume": bool(auto_resume and target is not None),
+            "resume_hint": (resume_hint or "")[:400],
+            "notified": False,
+        }
+    return True, f"تم بدء المهمة الخلفية `{jid}` (PID: `{proc.pid}`)\nالسجل: `{log_path}`\nسيتم إشعارك تلقائياً فور انتهائها واستكمال العمل."
+
+def bg_watcher_loop():
+    while True:
+        time.sleep(3.0)
+        finished = []
+        with bg_jobs_lock:
+            for jid, j in list(bg_jobs.items()):
+                if j.get("notified"):
+                    continue
+                rc = j["proc"].poll()
+                if rc is not None:
+                    j["notified"] = True
+                    finished.append((jid, j, rc))
+        for jid, j, rc in finished:
+            try:
+                j["fh"].close()
+            except Exception:
+                pass
+            tail = ""
+            if os.path.isfile(j["log_path"]):
+                try:
+                    with open(j["log_path"], "r", encoding="utf-8", errors="replace") as f:
+                        tail = f.read()[-1500:].strip()
+                except Exception:
+                    pass
+            tgt = j.get("target")
+            if tgt:
+                dur = int(time.time() - j["start_ts"])
+                st_txt = f"✅ انتهت المهمة الخلفية `{j['name']}` ({jid}) بنجاح خلال {dur}ث." if rc == 0 else f"⚠️ انتهت المهمة الخلفية `{j['name']}` ({jid}) برمز خروج {rc}."
+                if j.get("auto_resume"):
+                    resume_prompt = (
+                        f"[إشعار نظام تلقائي: انتهت المهمة الخلفية '{j['name']}' ({jid}) برمز خروج {rc} خلال {dur}ث]\n"
+                        f"آخر المخرجات:\n{tail[-1000:]}\n\n"
+                        f"{j.get('resume_hint') or 'أكمل الآن الخطوة التالية من المشروع تلقائياً بناءً على هذه النتيجة حتى يكتمل الطلب النهائي للمستخدم.'}"
+                    )
+                    executor.submit(run_ai_job, tgt, None, resume_prompt, bypass_danger=True)
+                else:
+                    send_text_msg(tgt, f"{st_txt}\n```\n{tail[-600:]}\n```", live=False)
 
 def get_background_job_status(job_id=None):
     with bg_jobs_lock:
@@ -2473,40 +2848,116 @@ def parse_patch_plan(raw_reply):
         raise AIError("لم يُرجع الذكاء الاصطناعي خطة تعديل بالصيغة المطلوبة.")
     return json.loads(m_json.group(0), strict=False)
 
+def quick_validate_file_syntax(file_path):
+    """تحقق فوري من صحة الصياغة لتفادي جولات تصحيح إضافية."""
+    low = file_path.lower()
+    if low.endswith(".py"):
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            ast.parse(f.read(), filename=file_path)
+        py_compile.compile(file_path, doraise=True)
+    elif low.endswith(".json"):
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            json.load(f)
+    elif low.endswith(".xml"):
+        ET.parse(file_path)
+    elif low.endswith(".sh"):
+        chk = subprocess.run(["bash", "-n", file_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if chk.returncode != 0:
+            raise RuntimeError(f"خطأ صياغة Bash: {chk.stderr.decode('utf-8', errors='replace')[:300]}")
+
+def _fuzzy_line_block_replace(content, search_txt, replace_txt):
+    """مطابقة ذكية تتجاوز فروق المسافات البادئة (مثل أسلوب Canvas/Aider)."""
+    src_lines = content.splitlines(keepends=True)
+    pat_lines = [l.strip() for l in search_txt.strip("\n").splitlines()]
+    if not pat_lines:
+        return None
+    m_len = len(pat_lines)
+    matches = []
+    for idx in range(0, len(src_lines) - m_len + 1):
+        window = [src_lines[idx + j].strip() for j in range(m_len)]
+        if window == pat_lines:
+            matches.append(idx)
+            if len(matches) > 1:
+                return "MULTI"
+    if len(matches) == 1:
+        pos = matches[0]
+        rep = replace_txt.strip("\n")
+        if src_lines[pos + m_len - 1].endswith("\n") and not rep.endswith("\n"):
+            rep += "\n"
+        new_lines = src_lines[:pos] + [rep] + src_lines[pos + m_len:]
+        return "".join(new_lines)
+    return None
+
 def apply_surgical_patches(file_path, patches):
     with open(file_path, "r", encoding="utf-8") as f:
         content = f.read()
     applied = []
     for p in patches:
+        if p.get("start_line") is not None and p.get("end_line") is not None and p.get("replace") is not None:
+            sl = max(1, int(p["start_line"]))
+            el = max(sl, int(p["end_line"]))
+            lines = content.splitlines(keepends=True)
+            if sl > len(lines):
+                raise RuntimeError(f"رقم السطر {sl} يتجاوز طول الملف ({len(lines)} سطر).")
+            rep = str(p["replace"])
+            if lines[min(el, len(lines)) - 1].endswith("\n") and not rep.endswith("\n"):
+                rep += "\n"
+            content = "".join(lines[:sl - 1] + [rep] + lines[el:])
+            applied.append(p.get("summary") or f"تعديل الأسطر {sl}-{el}")
+            continue
+
         search_txt = p.get("search")
         replace_txt = p.get("replace")
         if not search_txt or replace_txt is None:
             continue
-        if search_txt not in content:
-            stripped = search_txt.strip("\n")
-            if stripped and stripped in content:
-                search_txt = stripped
-                replace_txt = replace_txt.strip("\n")
-            else:
-                raise RuntimeError(f"تعذر مطابقة السطر المطلوب تعديله بدقة:\n{search_txt[:140]}")
-        count = content.count(search_txt)
-        if count > 1:
-            raise RuntimeError(f"المقطع مطابق في {count} مواضع — يجب تحديد سياق أدق للتعديل الجراحي.")
-        content = content.replace(search_txt, replace_txt, 1)
-        applied.append(p.get("summary") or "تعديل جراحي")
+        if search_txt in content:
+            count = content.count(search_txt)
+            if count > 1:
+                raise RuntimeError(f"المقطع مطابق في {count} مواضع — أضف سطراً قبله أو بعده، أو استخدم `start_line`/`end_line`.")
+            content = content.replace(search_txt, replace_txt, 1)
+            applied.append(p.get("summary") or "تعديل جراحي")
+            continue
+
+        stripped = search_txt.strip("\n")
+        if stripped and stripped in content and content.count(stripped) == 1:
+            content = content.replace(stripped, replace_txt.strip("\n"), 1)
+            applied.append(p.get("summary") or "تعديل جراحي")
+            continue
+
+        fuzzy_res = _fuzzy_line_block_replace(content, search_txt, replace_txt)
+        if fuzzy_res == "MULTI":
+            raise RuntimeError("المقطع مطابق في عدة مواضع — حدد سياقاً أوسع أو `start_line`/`end_line`.")
+        if fuzzy_res is not None:
+            content = fuzzy_res
+            applied.append(p.get("summary") or "تعديل ذكي")
+            continue
+
+        # إرجاع أقرب سطر للمساعدة الفورية دون إعادة قراءة الملف
+        first_line = next((l.strip() for l in search_txt.splitlines() if l.strip()), "")
+        file_lines = content.splitlines()
+        hint_lines = difflib.get_close_matches(first_line, file_lines, n=2, cutoff=0.45) if first_line else []
+        hint_msg = ""
+        if hint_lines:
+            numbered = [f"L{file_lines.index(hl) + 1}: {hl[:100]}" for hl in hint_lines]
+            hint_msg = "\nأقرب أسطر موجودة في الملف:\n" + "\n".join(numbered)
+        raise RuntimeError(f"تعذر مطابقة السطر المطلوب تعديله:{hint_msg or (' ' + search_txt[:120])}")
+
     if not applied:
         raise RuntimeError("لم يتم العثور على أي تعديلات قابلة للتطبيق.")
     tmp_path = file_path + ".new"
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(content)
-    if file_path.endswith(".py"):
-        py_compile.compile(tmp_path, doraise=True)
-    elif file_path.endswith(".sh"):
-        chk = subprocess.run(["bash", "-n", tmp_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if chk.returncode != 0:
+    try:
+        quick_validate_file_syntax(tmp_path if file_path.endswith((".py", ".sh")) else file_path)
+    except Exception:
+        if os.path.exists(tmp_path):
             os.unlink(tmp_path)
-            raise RuntimeError(f"خطأ صياغة Bash: {chk.stderr.decode('utf-8', errors='replace')}")
+        raise
     os.replace(tmp_path, file_path)
+    try:
+        quick_validate_file_syntax(file_path)
+    except Exception as syn_err:
+        raise RuntimeError(f"تم التعديل لكن ظهر خطأ صياغة: {syn_err}")
     return applied
 
 # ==================== تقسيم الرسائل الطويلة مع الحفاظ على كتل الكود ====================
@@ -3763,7 +4214,7 @@ def welcome_text(cfg):
         "• `/voice` — إعدادات الصوت والرد الصوتي (STT + TTS)\n"
         "• `/role [auto|dev|designer|marketer|general]` — تحديد التخصص والصلاحيات\n"
         "• `/skills` — إدارة المهارات المخصصة الخفيفة\n"
-        "• `/remember <معلومة>` — حفظ حقيقة دائمة في ذاكرة الوكيل\n"
+        "• `/projects` `/projects open <id>` `/projects map <id>` — إدارة المشاريع وخريطة التنفيذ\n• `/profile` — ملف متطلباتك وأسلوبك الدائم\n• `/remember <معلومة>` — حفظ حقيقة دائمة في ذاكرة الوكيل\n"
         "• `/tasks` `/speed <id>` `/cancel <id>` — متابعة المهام المتوازية، تسريعها، أو إلغاء أي مهمة\n"
         "• `/jobs` — عرض/إدارة المهام الخلفية\n"
         "• `/usage` — إحصائيات الاستهلاك وزمن الاستجابة\n"
@@ -3790,6 +4241,7 @@ pending_confirmations = {}
 chat_cwds = {}
 chat_summaries = {}
 chat_histories = {}
+chat_task_ledgers = {}
 update_mode = {"needs_mentions": None}
 executor = concurrent.futures.ThreadPoolExecutor(max_workers=24)
 uid_holder = {"uid": None}
@@ -3854,9 +4306,11 @@ def load_histories():
             if isinstance(raw_h, dict) and "histories" in raw_h:
                 h_map = raw_h.get("histories") or {}
                 s_map = raw_h.get("summaries") or {}
+                l_map = raw_h.get("ledgers") or {}
             else:
                 h_map = raw_h or {}
                 s_map = {}
+                l_map = {}
             for k_str, msgs in h_map.items():
                 if ":" in k_str:
                     kind, tid_s = k_str.split(":", 1)
@@ -3867,6 +4321,23 @@ def load_histories():
                     kind, tid_s = k_str.split(":", 1)
                     tid = int(tid_s) if tid_s.lstrip("-").isdigit() else tid_s
                     chat_summaries[(kind, tid)] = summ
+            for k_str, ldg in l_map.items():
+                if ":" in k_str and isinstance(ldg, list):
+                    kind, tid_s = k_str.split(":", 1)
+                    tid = int(tid_s) if tid_s.lstrip("-").isdigit() else tid_s
+                    chat_task_ledgers[(kind, tid)] = ldg[-40:]
+        except Exception:
+            pass
+    if os.path.isfile(CONFIRM_FILE):
+        try:
+            with open(CONFIRM_FILE, "r", encoding="utf-8") as f:
+                raw_c = json.load(f)
+            now = time.time()
+            for k_str, cv in (raw_c or {}).items():
+                if ":" in k_str and isinstance(cv, dict) and float(cv.get("expires") or 0) > now:
+                    kind, tid_s = k_str.split(":", 1)
+                    tid = int(tid_s) if tid_s.lstrip("-").isdigit() else tid_s
+                    pending_confirmations[(kind, tid)] = cv
         except Exception:
             pass
 
@@ -3875,9 +4346,27 @@ def save_histories():
         with history_lock:
             ser_h = {f"{k[0]}:{k[1]}": list(v) for k, v in chat_histories.items()}
             ser_s = {f"{k[0]}:{k[1]}": str(v) for k, v in chat_summaries.items() if v}
-            atomic_write_json(HIST_FILE, {"histories": ser_h, "summaries": ser_s}, mode=0o600)
+            ser_l = {f"{k[0]}:{k[1]}": list(v)[-40:] for k, v in chat_task_ledgers.items() if v}
+            atomic_write_json(HIST_FILE, {"histories": ser_h, "summaries": ser_s, "ledgers": ser_l}, mode=0o600)
     except Exception:
         pass
+
+def save_confirmations():
+    try:
+        ser_c = {f"{k[0]}:{k[1]}": v for k, v in pending_confirmations.items() if isinstance(v, dict)}
+        atomic_write_json(CONFIRM_FILE, ser_c, mode=0o600)
+    except Exception:
+        pass
+
+def record_ledger_event(target, entry):
+    if not target or not entry:
+        return
+    with history_lock:
+        lst = chat_task_ledgers.setdefault(target, [])
+        if not lst or lst[-1] != entry:
+            lst.append(entry)
+        if len(lst) > 40:
+            chat_task_ledgers[target] = lst[-40:]
 
 def mark_seen(item_id):
     if item_id is None:
@@ -4114,11 +4603,13 @@ def delete_simplex_address_now():
         save_agent_state(st)
         log("🔒 تم حذف رابط الدعوة من الخادم فور الاتصال الأول.")
 
-def get_target_cwd(target):
+def get_target_cwd(target, role="general"):
     c = chat_cwds.get(target)
     if c and os.path.isdir(c):
         return c
-    return APP_HOME if os.path.isdir(APP_HOME) else os.getcwd()
+    if role == "dev" and os.path.isdir(PROJECTS_DIR):
+        return PROJECTS_DIR
+    return PROJECTS_DIR if os.path.isdir(PROJECTS_DIR) else (APP_HOME if os.path.isdir(APP_HOME) else os.getcwd())
 
 # ==================== تنفيذ الأدوات (منفصلة في المستوى الأعلى للوضوح والتطوير الذاتي) ====================
 def execute_agent_tool(tool_name, args, target=None, role="general", on_status=None):
@@ -4167,13 +4658,27 @@ def execute_agent_tool(tool_name, args, target=None, role="general", on_status=N
             return f"الملف غير موجود: {raw_p}", False
         if is_protected_file_path(path):
             return f"BLOCKED_DANGEROUS:تعديل ملف محمي ({path})", True
-        search_txt = args.get("search")
-        replace_txt = args.get("replace")
-        if not search_txt or replace_txt is None:
-            return "يجب توفير `search` و `replace`.", False
+        patches = []
+        if isinstance(args.get("edits"), list) and args["edits"]:
+            for idx_e, item_e in enumerate(args["edits"], 1):
+                if isinstance(item_e, dict):
+                    patches.append({
+                        "summary": f"تعديل #{idx_e}",
+                        "search": item_e.get("search"),
+                        "replace": item_e.get("replace"),
+                        "start_line": item_e.get("start_line"),
+                        "end_line": item_e.get("end_line"),
+                    })
+        elif args.get("start_line") is not None and args.get("end_line") is not None and args.get("replace") is not None:
+            patches.append({"summary": "تعديل بالنطاق", "start_line": args.get("start_line"), "end_line": args.get("end_line"), "replace": str(args.get("replace"))})
+        elif args.get("search") and args.get("replace") is not None:
+            patches.append({"summary": "edit_file", "search": str(args.get("search")), "replace": str(args.get("replace"))})
+        if not patches:
+            return "يجب توفير `edits` أو `search`/`replace` أو `start_line`/`end_line`.", False
         try:
-            applied = apply_surgical_patches(path, [{"summary": "edit_file", "search": str(search_txt), "replace": str(replace_txt)}])
-            return f"✅ تم تعديل `{os.path.basename(path)}` جراحياً بنجاح ({len(applied)} تعديل).", False
+            applied = apply_surgical_patches(path, patches)
+            register_file_in_active_project(path)
+            return f"✅ تم تعديل `{os.path.basename(path)}` جراحياً بنجاح ({len(applied)} تعديل، الصياغة سليمة ✅).", False
         except Exception as e:
             return f"⚠️ فشل التعديل الجراحي: {e}", False
 
@@ -4190,7 +4695,13 @@ def execute_agent_tool(tool_name, args, target=None, role="general", on_status=N
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
-        return f"✅ تمت كتابة {len(content)} حرف في {path} بنجاح.", False
+        register_file_in_active_project(path)
+        syn_note = ""
+        try:
+            quick_validate_file_syntax(path)
+        except Exception as syn_e:
+            syn_note = f" ⚠️ تحذير صياغة: {syn_e}"
+        return f"✅ تمت كتابة {len(content)} حرف في {path} بنجاح.{syn_note}", False
 
     if name == "run_shell":
         cmd = str(args.get("command") or "").strip()
@@ -4208,7 +4719,7 @@ def execute_agent_tool(tool_name, args, target=None, role="general", on_status=N
             return "المهام الخلفية متاحة في وضع المطور (`/role dev`).", False
         cmd = str(args.get("command") or "").strip()
         jname = str(args.get("name") or "bg_task").strip()
-        ok_j, msg_j = start_background_job(cmd, name=jname, cwd=cur_cwd)
+        ok_j, msg_j = start_background_job(cmd, name=jname, cwd=cur_cwd, target=target, auto_resume=True)
         if not ok_j and msg_j.startswith("BLOCKED_DANGEROUS:"):
             return msg_j, True
         return msg_j, False
@@ -4256,6 +4767,27 @@ def execute_agent_tool(tool_name, args, target=None, role="general", on_status=N
 
     if name == "social_bridge":
         return handle_social_bridge_tool(args, target=target, on_status=on_status), False
+
+    if name == "project_manager":
+        return handle_project_manager_tool(args, target=target), False
+
+    if name == "update_user_profile":
+        uprof = load_user_profile()
+        if args.get("profession"): uprof["profession"] = str(args["profession"]).strip()
+        if args.get("reply_style"): uprof["reply_style"] = str(args["reply_style"]).strip()
+        if args.get("language"): uprof["language"] = str(args["language"]).strip()
+        if args.get("add_rule"):
+            r_txt = str(args["add_rule"]).strip()
+            rules = [x for x in (uprof.get("rules") or []) if x != r_txt]
+            rules.append(r_txt)
+            uprof["rules"] = rules[-20:]
+        if args.get("add_stack"):
+            st_txt = str(args["add_stack"]).strip()
+            stk = [x for x in (uprof.get("preferred_stack") or []) if x != st_txt]
+            stk.append(st_txt)
+            uprof["preferred_stack"] = stk[-20:]
+        save_user_profile(uprof)
+        return f"✅ تم تحديث ملف متطلبات المستخدم الدائم:\n{format_user_profile_prompt(uprof)}", False
 
     if name == "apk_toolchain":
         return handle_apk_toolchain_tool(args, target=target), False
@@ -4378,6 +4910,11 @@ def describe_tool_action(tool_name, args):
     if name == "social_bridge":
         plat = str(args.get("platform") or "المنصة")
         return f"🔗 أقوم بتجهيز والتعامل مع ربط `{plat}`...", "🔗"
+    if name == "project_manager":
+        p_act = str(args.get("action") or "list").lower()
+        return f"🗂️ أقوم بإدارة خريطة المشروع ({p_act})...", "🗂️"
+    if name == "update_user_profile":
+        return "👤 أقوم بحفظ تفضيلاتك الدائمة في ملف المستخدم...", "👤"
     if name == "apk_toolchain":
         act_map = {
             "check_env": "فحص بيئة بناء تطبيقات أندرويد على جهازك",
@@ -5211,6 +5748,68 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         set_stage_reaction(target, item_id, "✅")
         return True
 
+    if cmd == "/projects":
+        if not rest or rest.lower() == "list":
+            send_long_reply(target, "🗂️ *قائمة المشاريع:*\n\n" + handle_project_manager_tool({"action": "list"}, target=target) + "\n\n💡 _لفتح مشروع واستكماله: `/projects open p001` | لعرض الخريطة: `/projects map p001`_")
+            set_stage_reaction(target, item_id, "✅")
+            return True
+        sub_p = rest.split(None, 1)
+        s_act = sub_p[0].lower()
+        s_id = sub_p[1].strip() if len(sub_p) > 1 else ""
+        if s_act in ("open", "resume") and s_id:
+            res = handle_project_manager_tool({"action": "open", "project_id": s_id}, target=target)
+            send_long_reply(target, f"📂 *تم تفعيل المشروع `{s_id}` لاستكماله!*\n```json\n{res[:3500]}\n```")
+            set_stage_reaction(target, item_id, "✅")
+            return True
+        if s_act == "map":
+            res = handle_project_manager_tool({"action": "get_map", "project_id": s_id}, target=target)
+            send_long_reply(target, f"🗺️ *خريطة تنفيذ المشروع:*\n```json\n{res[:3500]}\n```")
+            set_stage_reaction(target, item_id, "✅")
+            return True
+        send_text_msg(target, "⚠️ استخدم `/projects` أو `/projects open <id>` أو `/projects map <id>`.", live=False)
+        set_stage_reaction(target, item_id, "✅")
+        return True
+
+    if cmd == "/profile":
+        uprof = load_user_profile()
+        if not rest:
+            txt_p = format_user_profile_prompt(uprof) or "_(لم يتم تسجيل تفضيلات دائمة بعد.)_"
+            send_long_reply(
+                target,
+                f"👤 *ملف متطلباتك وأسلوبك الدائم (`user_profile.json`):*\n\n{txt_p}\n\n"
+                "💡 _أمثلة للتعديل السريع:_\n"
+                "• `/profile role مبرمج`\n"
+                "• `/profile style رد مختصر ومباشر`\n"
+                "• `/profile rule لا تسألني قبل كتابة الكود`\n"
+                "• `/profile clear`"
+            )
+            set_stage_reaction(target, item_id, "✅")
+            return True
+        if rest.lower() in ("clear", "reset"):
+            save_user_profile(dict(DEFAULT_USER_PROFILE))
+            send_text_msg(target, "🧹 تم مسح ملف متطلبات المستخدم الدائم.", live=False)
+            set_stage_reaction(target, item_id, "✅")
+            return True
+        sub_u = rest.split(None, 1)
+        k_u = sub_u[0].lower()
+        v_u = sub_u[1].strip() if len(sub_u) > 1 else ""
+        if k_u in ("role", "profession") and v_u:
+            uprof["profession"] = v_u
+        elif k_u == "style" and v_u:
+            uprof["reply_style"] = v_u
+        elif k_u == "lang" and v_u:
+            uprof["language"] = v_u
+        elif k_u == "rule" and v_u:
+            uprof.setdefault("rules", []).append(v_u)
+        elif k_u == "stack" and v_u:
+            uprof.setdefault("preferred_stack", []).append(v_u)
+        else:
+            uprof.setdefault("rules", []).append(rest)
+        save_user_profile(uprof)
+        send_long_reply(target, f"✅ *تم تحديث ملف المستخدم الدائم:*\n{format_user_profile_prompt(uprof)}")
+        set_stage_reaction(target, item_id, "✅")
+        return True
+
     if cmd == "/remember":
         if not rest:
             mem = load_user_memory()
@@ -5398,6 +5997,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         with history_lock:
             chat_histories.pop(target, None)
             chat_summaries.pop(target, None)
+            chat_task_ledgers.pop(target, None)
         chat_cwds.pop(target, None)
         save_histories()
         send_text_msg(target, "🧹 *تم مسح ذاكرة المحادثة بنجاح!* ✨", live=False)
@@ -5687,13 +6287,69 @@ def append_history(target, user_text, assistant_text, had_image=False, file_note
     save_histories()
 
 # ==================== محرك المعالجة والتفكير والأدوات المتعدد ====================
+MUTATING_TOOLS = {"write_file", "edit_file", "run_shell", "start_bg_job", "send_file", "send_voice", "apk_toolchain"}
+HALLUCINATED_INTENT_RE = re.compile(
+    r"(?:جاري\s+(?:الآن\s+)?(?:كتابة|إنشاء|بناء|تجهيز|تعديل)|سأقوم\s+الآن\s+ب|خليك\s+معي\s+ثواني|ثواني\s+وأكون\s+خلصت|أبدأ\s+بكتابة\s+الكود\s+الآن)",
+    re.I,
+)
+
+class LoopGuard:
+    """كاشف التكرار والتوقف بدون تقدم حقيقي (Zero-Infinite-Loop Guard)."""
+    def __init__(self, max_steps=MAX_TOOL_STEPS, stall_limit=STALL_LIMIT):
+        self.max_steps = max_steps
+        self.stall_limit = stall_limit
+        self.seen_readonly = {}   # signature -> cached result
+        self.no_progress_streak = 0
+        self.mutated_anything = False
+        self.nudge_count = 0
+
+    @staticmethod
+    def _sig(t_name, t_args):
+        try:
+            canon = json.dumps(t_args or {}, sort_keys=True, ensure_ascii=False)
+        except Exception:
+            canon = str(t_args)
+        return f"{t_name}::{canon}"
+
+    def check_duplicate_readonly(self, t_name, t_args):
+        if t_name in MUTATING_TOOLS:
+            return None
+        sig = self._sig(t_name, t_args)
+        return self.seen_readonly.get(sig)
+
+    def record_outcome(self, t_name, t_args, tool_out, blocked):
+        if blocked:
+            return
+        sig = self._sig(t_name, t_args)
+        if t_name in MUTATING_TOOLS:
+            is_err = str(tool_out).startswith(("⚠️", "فشل", "تعذر", "الملف غير موجود", "المجلد غير موجود"))
+            if not is_err:
+                self.mutated_anything = True
+                self.no_progress_streak = 0
+                self.seen_readonly.clear()  # disk state changed; old reads invalidated
+                return
+        else:
+            if sig not in self.seen_readonly:
+                self.seen_readonly[sig] = str(tool_out)[:1200]
+                self.no_progress_streak = 0
+                return
+        self.no_progress_streak += 1
+
+    def is_stalled(self):
+        return self.no_progress_streak >= self.stall_limit
+
 def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False, from_voice=False, voice_ext=".ogg", bubble=None):
     conf = pending_confirmations.get(target)
     if conf and not bypass_danger:
         if time.time() > conf["expires"]:
             pending_confirmations.pop(target, None)
+            save_confirmations()
+            if text.strip().isdigit() and len(text.strip()) == 4:
+                send_text_msg(target, f"⌛ انتهت مهلة كود التأكيد (`{text.strip()}`). أعد إرسال طلبك لتوليد كود جديد.", live=False)
+                return
         elif text.strip() in (conf["code"], f"تأكيد {conf['code']}"):
             pending_confirmations.pop(target, None)
+            save_confirmations()
             react_msg(target, item_id, "⏳", add=True)
             if conf["type"] == "self_improve":
                 bubble = LiveBubble(target, header="⏳ *تنفيذ التطوير المؤكد...*")
@@ -5710,11 +6366,11 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                     react_msg(target, item_id, "⏳", add=False)
             elif conf["type"] == "exec_cmd":
                 cmd_str = conf["payload"]
-                cur_cwd = get_target_cwd(target)
+                cur_cwd = get_target_cwd(target, role="dev")
                 bubble = LiveBubble(target, header="⏳ *تنفيذ الأمر المؤكد...*")
                 bubble.start(f"تشغيل: `{cmd_str}`")
                 try:
-                    proc = subprocess.run(["bash", "-lc", cmd_str], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45, cwd=cur_cwd)
+                    proc = subprocess.run(["bash", "-lc", cmd_str], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, cwd=cur_cwd)
                     res_txt = proc.stdout.decode("utf-8", errors="replace").strip() or proc.stderr.decode("utf-8", errors="replace").strip() or f"(رمز الخروج: {proc.returncode})"
                     bubble.finish(f"✅ *تم التنفيذ:*\n```\n{res_txt[:4000]}\n```")
                 except Exception as e:
@@ -5742,9 +6398,10 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
             danger_reasons = check_dangerous_intent(text)
             if danger_reasons:
                 code = str(random.randint(1000, 9999))
-                pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + 120, "payload": text}
+                pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + CONFIRM_TTL_SEC, "payload": text}
+                save_confirmations()
                 react_msg(target, item_id, "🛡️", add=True)
-                send_text_msg(target, f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\nرصدتُ عملية حساسة: *{'، '.join(danger_reasons)}*.\nللتأكيد أرسل الرقم: `{code}`\nللإلغاء: `/cancel`", live=False)
+                send_text_msg(target, f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\nرصدتُ عملية حساسة: *{'، '.join(danger_reasons)}*.\nللتأكيد أرسل الرقم: `{code}` (صالح 10 دقائق)\nللإلغاء: `/cancel`", live=False)
                 return
         if IMPROVE_INTENT_RE.search(text):
             handle_self_improve(target, item_id, text)
@@ -5754,7 +6411,9 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
     role = detect_intent_and_role(text, cfg, has_media=has_img, has_file=has_file, file_name=(attached_file["name"] if has_file else ""))
     role_prof = ROLE_PROFILES.get(role, ROLE_PROFILES["general"])
     summary_str = chat_summaries.get(target) or ""
-    cur_cwd = get_target_cwd(target)
+    cur_cwd = get_target_cwd(target, role=role)
+    if target not in chat_cwds:
+        chat_cwds[target] = cur_cwd
 
     tts_mode = ((cfg.get("voice") or {}).get("tts_reply_mode") or "auto").lower()
     want_voice_reply = (tts_mode == "always") or (tts_mode == "auto" and from_voice)
@@ -5803,6 +6462,13 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
         ctx_msgs = []
         if summary_str:
             ctx_msgs.append({"role": "user", "content": f"[ملخص السياق السابق: {summary_str}]"})
+        active_pmap = get_active_project_for_target(target)
+        if active_pmap:
+            ctx_msgs.append({"role": "user", "content": f"[خريطة المشروع النشط ({active_pmap.get('id')} — {active_pmap.get('name')}):\n{json.dumps(active_pmap, ensure_ascii=False)[:2500]}]"})
+        with history_lock:
+            ledger_items = list(chat_task_ledgers.get(target) or [])
+        if ledger_items:
+            ctx_msgs.append({"role": "user", "content": "[سجل الإنجاز الفعلي على القرص حتى الآن:\n" + "\n".join(f"- {x}" for x in ledger_items[-20:]) + "]"})
         ctx_msgs.extend(history)
         ctx_msgs.append({"role": "user", "content": user_content})
 
@@ -5811,8 +6477,12 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
         final_reply = ""
         voice_sent_via_tool = False
 
+        max_steps = MAX_TOOL_STEPS if role in ("dev", "designer", "marketer") else MAX_TOOL_STEPS_GENERAL
+        guard = LoopGuard(max_steps=max_steps, stall_limit=STALL_LIMIT)
+        gen_max_tokens = 8192 if role == "dev" else 4096
         speed_hint_injected = False
-        for step_i in range(MAX_TOOL_STEPS):
+
+        for step_i in range(max_steps):
             if cancel_ev.is_set():
                 return
             if speed_ev.is_set() and not speed_hint_injected:
@@ -5826,7 +6496,7 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                 work_messages, cfg,
                 bubble=bubble if step_i == 0 else None,
                 need_vision=need_vision,
-                max_tokens=2048,
+                max_tokens=gen_max_tokens,
                 allow_stream=(step_i == 0 and not want_voice_reply),
                 allowed_tools=role_prof["tools"],
                 role=role,
@@ -5838,19 +6508,44 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
 
             tool_calls = native_calls if native_calls else parse_all_tool_calls(reply)
             if not tool_calls:
-                final_reply = strip_tool_markup(reply)
+                cand_reply = strip_tool_markup(reply)
+                if role in ("dev", "designer") and guard.nudge_count < 2 and HALLUCINATED_INTENT_RE.search(cand_reply):
+                    guard.nudge_count += 1
+                    work_messages.append({"role": "assistant", "content": cand_reply[:600]})
+                    work_messages.append({"role": "user", "content": "تنبيه نظام: لا تكتفِ بوصف ما ستفعله نصياً! استدعِ الأداة المطلوبة فوراً الآن لتنفيذ العمل فعلياً."})
+                    continue
+                final_reply = cand_reply
                 break
 
             step_results = []
-            if speed_ev.is_set() and len(tool_calls) > 1:
+            def _can_parallelize_batch(calls):
+                if len(calls) <= 1:
+                    return False
+                if speed_ev.is_set():
+                    return True
+                seen_write_paths = set()
+                for tn, ta in calls:
+                    if tn in ("run_shell", "start_bg_job", "apk_toolchain"):
+                        return False
+                    if tn in ("write_file", "edit_file"):
+                        p_key = str((ta or {}).get("path") or "").strip()
+                        if not p_key or p_key in seen_write_paths:
+                            return False
+                        seen_write_paths.add(p_key)
+                return True
+
+            if _can_parallelize_batch(tool_calls):
                 set_stage_reaction(target, item_id, "⚡")
-                bubble.push_step(f"⚡ أقوم بتنفيذ {len(tool_calls)} خطوات بالتوازي في نفس الوقت لتسريع المهمة...")
+                bubble.push_step(f"⚡ أقوم بتنفيذ {len(tool_calls)} خطوات بالتوازي...")
                 def _run_parallel_tool(item_pair):
                     tn, ta = item_pair
+                    cached = guard.check_duplicate_readonly(tn, ta)
+                    if cached is not None:
+                        return tn, ta, f"[تمت قراءته مسبقاً بدون تغيير]\n{cached}", False, True
                     h_step, _ = describe_tool_action(tn, ta)
                     bubble.push_step(h_step, mark_prev_done=False)
                     tout, blk = execute_agent_tool(tn, ta, target=target, role=role, on_status=bubble.push_step)
-                    return tn, ta, tout, blk
+                    return tn, ta, tout, blk, False
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(tool_calls))) as par_pool:
                     par_outcomes = list(par_pool.map(_run_parallel_tool, tool_calls))
             else:
@@ -5858,45 +6553,70 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                 for t_name, t_args in tool_calls:
                     if cancel_ev.is_set():
                         return
+                    cached = guard.check_duplicate_readonly(t_name, t_args)
+                    if cached is not None:
+                        par_outcomes.append((t_name, t_args, f"[تمت قراءته مسبقاً بدون تغيير — انتقل للخطوة التالية]\n{cached}", False, True))
+                        continue
                     human_step, stage_emoji = describe_tool_action(t_name, t_args)
                     set_stage_reaction(target, item_id, stage_emoji)
                     bubble.push_step(human_step)
                     tool_out, blocked = execute_agent_tool(t_name, t_args, target=target, role=role, on_status=bubble.push_step)
-                    par_outcomes.append((t_name, t_args, tool_out, blocked))
+                    par_outcomes.append((t_name, t_args, tool_out, blocked, False))
 
             if cancel_ev.is_set():
                 return
 
-            for t_name, t_args, tool_out, blocked in par_outcomes:
+            dup_count = 0
+            for t_name, t_args, tool_out, blocked, was_dup in par_outcomes:
+                if was_dup:
+                    dup_count += 1
+                guard.record_outcome(t_name, t_args, tool_out, blocked)
                 if t_name == "send_voice" and tool_out == "VOICE_SENT_OK":
                     voice_sent_via_tool = True
+                if t_name in ("write_file", "edit_file") and not blocked and str(tool_out).startswith("✅"):
+                    record_ledger_event(target, f"{t_name}: {t_args.get('path', '')}")
+                elif t_name == "send_file" and not blocked and "بنجاح" in str(tool_out):
+                    record_ledger_event(target, f"sent_file: {t_args.get('path', '')}")
+                elif t_name == "apk_toolchain" and not blocked and str(tool_out).startswith("✅"):
+                    record_ledger_event(target, f"apk_toolchain({t_args.get('action')}): {str(tool_out)[:100]}")
+
                 if blocked:
                     reason = tool_out.split(":", 1)[1] if ":" in tool_out else tool_out
                     code = str(random.randint(1000, 9999))
                     if t_name == "run_shell" and t_args.get("command"):
-                        pending_confirmations[target] = {"code": code, "type": "exec_cmd", "expires": time.time() + 120, "payload": str(t_args.get("command"))}
+                        pending_confirmations[target] = {"code": code, "type": "exec_cmd", "expires": time.time() + CONFIRM_TTL_SEC, "payload": str(t_args.get("command"))}
                     else:
-                        pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + 120, "payload": text}
-                    bubble.finish(f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n• *السبب:* {reason}\nللتأكيد أرسل: `{code}`\nللإلغاء: `/cancel`")
+                        pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + CONFIRM_TTL_SEC, "payload": text}
+                    save_confirmations()
+                    bubble.finish(f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n• *السبب:* {reason}\nللتأكيد أرسل: `{code}` (صالح 10 دقائق)\nللإلغاء: `/cancel`")
                     set_stage_reaction(target, item_id, "🛡️")
                     return
-                step_results.append(f'<TOOL_RESULT name="{t_name}">\n{tool_out[:2400]}\n</TOOL_RESULT>')
+                step_results.append(f'<TOOL_RESULT name="{t_name}">\n{str(tool_out)[:3200]}\n</TOOL_RESULT>')
 
-            if len(work_messages) > len(ctx_msgs) + 2:
-                for wi in range(len(ctx_msgs), len(work_messages) - 1):
+            # الحفاظ على آخر 6 خطوات كاملة، وتلخيص الخطوات الأقدم فقط دون مسح المسارات
+            cutoff = len(work_messages) - 12
+            if cutoff > len(ctx_msgs):
+                for wi in range(len(ctx_msgs), cutoff):
                     c_old = str(work_messages[wi].get("content") or "")
-                    if "<TOOL_RESULT" in c_old and len(c_old) > 260:
-                        work_messages[wi]["content"] = c_old[:200] + "\n...[ملخص نتيجة سابقة]"
+                    if "<TOOL_RESULT" in c_old and len(c_old) > 450:
+                        work_messages[wi]["content"] = c_old[:400] + "\n...[ملخص نتيجة أقدم]"
 
-            asst_note = reply[:800] if reply else f"[استدعاء أدوات: {', '.join(n for n, _ in tool_calls)}]"
+            asst_note = reply[:1200] if reply else f"[استدعاء أدوات: {', '.join(n for n, _ in tool_calls)}]"
             work_messages.append({"role": "assistant", "content": asst_note})
-            work_messages.append({"role": "user", "content": "\n".join(step_results)})
+            extra_hint = "\n[تنبيه: تم منع تكرار قراءة نفس البيانات. انتقل فوراً لكتابة/تنفيذ الخطوة التالية أو قدّم التقرير النهائي.]" if dup_count else ""
+            work_messages.append({"role": "user", "content": "\n".join(step_results) + extra_hint})
+
+            if guard.is_stalled():
+                bubble.push_step("⚠️ رصدتُ توقف التقدم دون تغيير فعلي، أُنهي الجولة بتلخيص الحالة...")
+                break
+
             set_stage_reaction(target, item_id, "🤔")
-            bubble.push_step("💭 أقوم بمراجعة النتائج وصياغة الرد النهائي لك...")
+            bubble.push_step(f"💭 الخطوة {step_i + 1}/{max_steps}: مراجعة النتائج ومتابعة التنفيذ...")
 
         if not final_reply:
-            work_messages.append({"role": "user", "content": "استنفدت خطوات الأدوات المتاحة. قدّم الآن ملخصاً نهائياً واضحاً ومباشراً للمستخدم بناءً على ما توصلت إليه بدون استدعاء أي أداة."})
-            reply_fin, _, _, fn_fin = invoke_ai_unified(work_messages, cfg, bubble=None, need_vision=False, max_tokens=1536, allow_stream=False, allowed_tools=None, role=role)
+            reason_note = "رصدت تكراراً بدون تقدم فعلي." if guard.is_stalled() else f"وصلت للحد الأقصى للخطوات ({max_steps})."
+            work_messages.append({"role": "user", "content": f"{reason_note} قدّم الآن ملخصاً صادقاً ومباشراً للمستخدم بما تم إنجازه فعلياً على القرص وما تعذر إكماله بالضبط بدون استدعاء أي أداة."})
+            reply_fin, _, _, fn_fin = invoke_ai_unified(work_messages, cfg, bubble=None, need_vision=False, max_tokens=2048, allow_stream=False, allowed_tools=None, role=role)
             if fn_fin: fallback_notice = fn_fin
             final_reply = strip_tool_markup(reply_fin)
 
@@ -6055,7 +6775,7 @@ def process_chat_item(achat):
         if text.startswith("/"):
             cmd0 = text.split()[0].lower()
             if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
-                        "/mymodel", "/model", "/update", "/wa", "/tg", "/connect", "/apk", "/voice", "/role", "/skills", "/remember", "/jobs", "/usage",
+                        "/mymodel", "/model", "/update", "/wa", "/tg", "/connect", "/apk", "/voice", "/role", "/skills", "/projects", "/profile", "/remember", "/jobs", "/usage",
                         "/backup", "/restore", "/restoresys", "/add", "/rename",
                         "/rebio", "/bio", "/desc", "/setbio", "/rephoto", "/avatar",
                         "/mood", "/providers", "/send", "/sendfile", "/getfile", "/files",
@@ -6218,6 +6938,8 @@ def main():
 
     rt = threading.Thread(target=reader_loop, daemon=True)
     rt.start()
+    bt = threading.Thread(target=bg_watcher_loop, daemon=True)
+    bt.start()
 
     u = send_cmd("/user")
     if u.get("type") != "activeUser":
