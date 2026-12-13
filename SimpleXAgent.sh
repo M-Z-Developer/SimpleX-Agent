@@ -584,6 +584,7 @@ HIST_FILE = os.path.join(APP_HOME, "chat_histories.json")
 BACKUP_DIR = os.path.join(APP_HOME, "backups")
 PROJECTS_DIR = os.path.join(APP_HOME, "projects")
 SYSTEM_BACKUP = os.path.join(BACKUP_DIR, "system_backup.tar.gz")
+PENDING_RESTART_FILE = os.path.join(APP_HOME, "pending_restart_notify.json")
 
 # ==================== إعدادات الذكاء الاصطناعي الاحتياطي (Ai H) ====================
 OAI_BASE = base64.b64decode("aHR0cHM6Ly9vYWkuYWlob3JkZS5uZXQvdjE=").decode()
@@ -696,7 +697,8 @@ TOOLS_SYSTEM_INSTRUCTIONS = """
 
 قواعد مهمة:
 - قبل تنفيذ أي مهمة تحتمل عدة خيارات أو طرق (مثل ربط خدمة خارجية أو بناء مشروع بعدة خيارات)، اعرض الخيارات بإيجاز للمستخدم أولاً ليختار المحدد (مثال: «هل أربطك بتيليجرام عبر Bot أم ApiKey أم Web App؟»).
-- نفّذ فوراً بالأدوات دون تخمين. بعد `<TOOL_RESULT>` أجب باختصار ووضوح.
+- إذا كان الطلب ناقصاً أو غامضاً (لم يحدد اسم الملف أو الخدمة أو المطلوب بدقة)، لا تخمّن ولا تنفّذ أوامر عشوائية؛ اطلب توضيحاً بسيطاً بجملة واحدة.
+- نفّذ فوراً بالأدوات عند وضوح الطلب، واشرح النتيجة بلغة بشرية بسيطة ومختصرة دون مصطلحات معقدة.
 - التزم حصراً بصيغة `<TOOL_CALL name="...">...</TOOL_CALL>` ولا تستخدم صيغة DSML.
 - لا تذكر أبداً أسماء الأدوات البرمجية أو الوسوم الداخلية للمستخدم (مثل `web_fetch` أو `run_shell` أو `TOOL_CALL`).
 """
@@ -709,7 +711,8 @@ def build_system_prompt(cfg, with_tools=True, cwd=None):
     cur_dir = cwd or APP_HOME
     extra = (
         f"اسمك: {name} (وكيل ذكي شخصي على SimpleX Chat).\n"
-        "قواعد الرد: كن سريعاً ومختصراً وإنسانياً؛ في التعريف بنفسك أو شرح المفاهيم المعروفة اكتفِ بخلاصة واضحة في أسطر قليلة ما لم يُطلب التفصيل."
+        "قواعد الرد: تحدث كإنسان بلغة بسيطة وودودة، وكن سريعاً ومختصراً (خاصة في التعريف بنفسك أو شرح الأشياء المعروفة). "
+        "تجنب المصطلحات التقنية المعقدة مع المستخدم العادي، وإذا كانت رسالته غير واضحة أو ناقصة أو مبهمة لا تخمّن أبداً — اطلب منه توضيحاً لطيفاً في جملة واحدة قصيرة."
     )
     if with_tools:
         extra += f"\nالمسار الحالي (CWD): {cur_dir} | المشاريع: {PROJECTS_DIR} | الملفات: {FILES_DIR}"
@@ -723,8 +726,8 @@ def build_system_prompt(cfg, with_tools=True, cwd=None):
 
 INTENT_CLASSIFIER_SYSTEM = (
     "أنت مصنف نوايا فائق السرعة. أجب برقم واحد فقط (0 أو 1) بدون أي نص إضافي:\n"
-    "0 = دردشة عادية، تحية، سؤال معرفي، شرح، أو استفسار عن الإمكانية (مثل: «هل يمكنك ربطي بواتساب؟»، «ما هو بايثون؟»، «كيف حالك؟»).\n"
-    "1 = أمر أو طلب تنفيذي مباشر لبدء عمل أو مهمة فعلية الآن (مثل: «قم الآن بربطي بتيليجرام»، «أنشئ ملف»، «احذف»، «شغل»، «ادخل مجلد»، «ارسل»، «ابحث»)."
+    "0 = دردشة عادية، تحية، سؤال معرفي، استفسار عن الإمكانية (مثل: «هل يمكنك ربطي بواتساب؟»)، أو عبارة غامضة/ناقصة تحتاج توضيحاً (مثل: «تم؟»، «سوه»، «اربطه»، «ما فهمت»).\n"
+    "1 = أمر تنفيذي واضح ومحدد لبدء عمل أو مهمة فعلية الآن (مثل: «قم الآن بربطي بتيليجرام»، «أنشئ ملف»، «جيب لي الوقت»، «احذف ملف كذا»، «ادخل مجلد كذا»)."
 )
 
 def classify_user_intent(text, cfg, summary=""):
@@ -836,17 +839,18 @@ def format_user_error(title, err_obj):
     msg = str(err_obj)
     hint = getattr(err_obj, "hint", "") or ""
     status = getattr(err_obj, "status", None)
-    lines = [f"❌ *{title}*"]
-    lines.append(f"• *التفاصيل:* `{msg}`")
+    lines = [f"⚠️ *{title}*"]
     if status == 401:
-        lines.append("• *السبب المحتمل:* مفتاح API غير صحيح أو منتهي الصلاحية.")
+        lines.append("• يبدو أن مفتاح الربط غير صحيح أو انتهت صلاحيته.")
     elif status == 402 or status == 429:
-        lines.append("• *السبب المحتمل:* تم تجاوز حد الاستخدام أو نفد الرصيد.")
+        lines.append("• الخدمة مشغولة حالياً أو تم تجاوز حد الاستخدام — جرّب بعد قليل أو بدّل النموذج عبر `/models`.")
     elif status == 404:
-        lines.append("• *السبب المحتمل:* رابط Endpoint أو اسم النموذج غير صحيح.")
+        lines.append("• اسم النموذج أو رابط الخدمة غير صحيح.")
+    elif status == 503:
+        lines.append("• تعذر الوصول للخدمة الآن — تأكد من اتصال الإنترنت ثم أعد المحاولة.")
     if hint:
-        lines.append(f"• *الحل المقترح:* {hint}")
-    lines.append("\n💡 _يمكنك نسخ رسالة الخطأ هذه وإرسالها لأي نموذج ذكاء اصطناعي للمساعدة، أو استخدام `/add` لتحديث المزود._")
+        lines.append(f"• *الحل:* {hint}")
+    lines.append(f"\n_تفاصيل تقنية: {msg[:180]}_")
     return "\n".join(lines)
 
 # ==================== أدوات HTTP عامة ====================
@@ -1762,6 +1766,25 @@ def collect_device_info():
         f"• 🐍 *Python:* `{platform.python_version()}` | *SimpleX:* `{spx_ver}`"
     )
 
+def save_pending_restart_notify(target, msg_id, kind="restart", detail=""):
+    if not target:
+        return
+    try:
+        os.makedirs(APP_HOME, exist_ok=True)
+        payload = {
+            "target": [target[0], target[1]],
+            "msg_id": msg_id,
+            "kind": kind,
+            "detail": detail,
+            "ts": time.time(),
+        }
+        tmp = PENDING_RESTART_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, PENDING_RESTART_FILE)
+    except Exception:
+        pass
+
 def schedule_background_restart(cmd):
     restart_log = os.path.join(APP_HOME, "restart.log")
     bg_script = f"sleep 2; {cmd}"
@@ -2656,6 +2679,7 @@ def main():
                 f"🔧 *التعديلات المطبقة ({len(applied)}):*\n{summary_bullets}\n\n"
                 f"🔄 _أعيد تشغيل نفسي الآن لتفعيل التحديث فوراً..._ ⚡"
             )
+            save_pending_restart_notify(target, bubble.msg_id, kind="improve")
             react_msg(target, item_id, "⏳", add=False)
             react_msg(target, item_id, "🎉", add=True)
             time.sleep(1.0)
@@ -2986,6 +3010,7 @@ def main():
             try:
                 kind = perform_restore(force_system=False)
                 bubble.finish(f"✅ *تمت الاستعادة بنجاح من:* `{kind}`\n🔄 _إعادة تحميل الوكيل الآن..._")
+                save_pending_restart_notify(target, bubble.msg_id, kind="restore")
                 react_msg(target, item_id, "⏳", add=False)
                 time.sleep(0.8)
                 os.execv(sys.executable, [sys.executable] + sys.argv)
@@ -3001,6 +3026,7 @@ def main():
             try:
                 kind = perform_restore(force_system=True)
                 bubble.finish(f"✅ *تمت استعادة {kind} بنجاح!*\n🔄 _إعادة تشغيل الوكيل الآن..._")
+                save_pending_restart_notify(target, bubble.msg_id, kind="restoresys")
                 react_msg(target, item_id, "⏳", add=False)
                 time.sleep(0.8)
                 os.execv(sys.executable, [sys.executable] + sys.argv)
@@ -3261,9 +3287,10 @@ def main():
                 os.replace(tmp_dl, SCRIPT_PATH)
                 bubble.push_step("تم التنزيل والتحقق بنجاح — جدولة إعادة التشغيل بالخلفية...")
                 bubble.finish(
-                    "✅ *تم تنزيل أحدث تحديث من GitHub بنجاح!*\n"
-                    "🔄 _جارٍ تشغيل `bash SimpleXAgent.sh restart` في مهمة بالخلفية الآن دون قطع الاتصال..._"
+                    "✅ *تم تنزيل التحديث من GitHub!*\n"
+                    "🔄 _جارٍ إعادة التشغيل الآن... سأخبرك فور عودة الاتصال._"
                 )
+                save_pending_restart_notify(target, bubble.msg_id, kind="update")
                 react_msg(target, item_id, "⏳", add=False)
                 react_msg(target, item_id, "🎉", add=True)
                 schedule_background_restart(f"bash {shlex.quote(SCRIPT_PATH)} restart")
@@ -3882,6 +3909,40 @@ def main():
 
     executor.submit(fetch_ai_text_models, True)
     executor.submit(fetch_openai_models, True)
+
+    def notify_after_restart():
+        if not os.path.isfile(PENDING_RESTART_FILE):
+            return
+        try:
+            with open(PENDING_RESTART_FILE, "r", encoding="utf-8") as f:
+                info = json.load(f)
+        except Exception:
+            info = None
+        try:
+            os.unlink(PENDING_RESTART_FILE)
+        except Exception:
+            pass
+        if not isinstance(info, dict) or (time.time() - float(info.get("ts") or 0) > 300):
+            return
+        t_raw = info.get("target")
+        if not isinstance(t_raw, list) or len(t_raw) != 2:
+            return
+        t = (t_raw[0], t_raw[1])
+        kind = info.get("kind") or "restart"
+        msg_map = {
+            "update": "✅ *تم التحديث وإعادة تشغيل الوكيل بنجاح!* 🚀\nالوكيل متصل الآن وجاهز لأوامرك.",
+            "restore": "✅ *تمت استعادة النسخة الاحتياطية وإعادة التشغيل بنجاح!* 🚀",
+            "restoresys": "✅ *تمت استعادة نسخة النظام وإعادة التشغيل بنجاح!* 🚀",
+            "improve": "✅ *تم تطبيق التطوير وإعادة التشغيل بنجاح!* 🚀",
+        }
+        done_msg = msg_map.get(kind, "✅ *تمت إعادة تشغيل الوكيل بنجاح!* 🚀")
+        mid = info.get("msg_id")
+        updated = update_text_msg(t, mid, done_msg, live=False) if mid is not None else False
+        if not updated:
+            send_text_msg(t, done_msg, live=False)
+        append_history(t, f"/{kind}", done_msg)
+
+    executor.submit(notify_after_restart)
 
     log(f"🚀 الوكيل جاهز ({cfg.get('bot_name', DEFAULT_BOT_NAME)}) — وضع الخصوصية المحلية التام مفعّل.")
     rt.join()
