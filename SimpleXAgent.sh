@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# SimpleXAgent.sh — وكيلك الذكي الشخصي على SimpleX Chat (وكيلك - Agent)
+# SimpleXAgent.sh — وكيلك الذكي الشخصي المتكيف على SimpleX Chat (وكيلك - Agent)
 # ==============================================================================
 # المزايا الأساسية:
 #   • خصوصية 100%: لا تخزين سحابي ولا أطراف خارجية — كل شيء محلي بين جهازك و SimpleX Chat.
 #   • أمان 99.9%: عنوان اتصال لمرة واحدة فقط يُحذف فور أول اتصال ويُقفل الوكيل على المالك.
-#   • أوامر أساسية تعمل حتى بدون AI: /add, /backup, /restore, /restoresys, /rename, /rebio, /rephoto, /send, /files, /sysinfo, /exec, /help
-#   • دعم كامل وسريع لإرسال واستلام مختلف الوسائط والملفات والمستندات لتنفيذ المشاريع الكبيرة.
-#   • ذكاء اصطناعي مرن: يدعم OpenAI / Anthropic / Gemini / Custom / curl مع احتياطي دائم (Ai H).
-#   • تنفيذ مباشر لأوامر النظام والأدوات (Tool Use) + فحص فوري لمعلومات الجهاز.
-#   • إعادة تشغيل آمنة في مهمة مستقبلية بالخلفية لمنع انقطاع الوكيل عن الدردشة.
-#   • تطوير ذاتي موثوق من الدردشة: تعديلات جراحية بصيغة آمنة لا تنكسر مع النصوص البرمجية.
-#   • حماية من الأوامر الخطيرة: يطلب تأكيداً واعياً قبل أي حذف أو تعديل حساس.
-#   • تجربة محادثة تفاعلية حية: ساعة رملية ⏳ وتحديث فوري للخطوات الجارية خطوة بخطوة.
+#   • ذكاء متكيف حسب التخصص والصلاحيات: مبرمج (صلاحيات تطوير واختبار عليا)، مصمم، مسوق، أو عام.
+#   • أوامر سريعة تعمل حتى بدون AI: /add, /role, /skills, /jobs, /usage, /backup, /restore,
+#     /restoresys, /rename, /rebio, /rephoto, /send, /files, /sysinfo, /exec, /help
+#   • دعم Native Tool Calling (OpenAI / Anthropic / Gemini) + تنفيذ أدوات متعدد + احتياطي Ai H.
+#   • حقيبة أدوات خفيفة وقوية للمبرمجين: edit_file جراحي، grep_search، list_dir، مهام خلفية، وبحث ويب.
+#   • تطوير ذاتي موثوق ومستدام: لا يُمسح عند إعادة التشغيل، مع نسخة احتياطية قبل كل تعديل.
 # ==============================================================================
 set -uo pipefail
 
@@ -22,6 +20,7 @@ DB_DIR="${APP_HOME}/db"
 FILES_DIR="${APP_HOME}/files"
 TMP_DIR="${APP_HOME}/tmp"
 BACKUP_DIR="${APP_HOME}/backups"
+SKILLS_DIR="${APP_HOME}/skills"
 CONFIG_FILE="${APP_HOME}/agent_config.json"
 STATE_FILE="${APP_HOME}/agent_state.json"
 PORT="${SIMPLEX_BOT_PORT:-5225}"
@@ -378,6 +377,21 @@ stop_existing() {
   sleep 0.5
 }
 
+# ==================== تطبيق استعادة قواعد البيانات بأمان بعد إيقاف المحرك ====================
+apply_pending_db_restore() {
+  local staged_dir="${BACKUP_DIR}/pending_db_restore"
+  [[ -d "$staged_dir" ]] || return 0
+  info "تطبيق استعادة قواعد البيانات المؤجلة بأمان..."
+  for suffix in "_chat.db" "_agent.db"; do
+    if [[ -f "${staged_dir}/db${suffix}" ]]; then
+      cp -f "${staged_dir}/db${suffix}" "${DB_DIR}${suffix}"
+      rm -f "${DB_DIR}${suffix}-wal" "${DB_DIR}${suffix}-shm" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$staged_dir"
+  ok "تمت استعادة قواعد البيانات بأمان تام."
+}
+
 # ==================== استخراج رابط المرة الواحدة فقط ====================
 extract_one_time_link() {
 python3 - "$PORT" "$CONFIG_FILE" "$STATE_FILE" "$DEFAULT_BOT_NAME" <<'BOOT_PY'
@@ -537,10 +551,19 @@ sys.exit(main())
 BOOT_PY
 }
 
-# ==================== كتابة وكيل الذكاء الاصطناعي والتخصيص ====================
+# ==================== كتابة وكيل الذكاء الاصطناعي (مع الحفاظ على التطوير الذاتي) ====================
 write_agent_code() {
-  mkdir -p "$APP_HOME" "$BACKUP_DIR"
-  cat > "${APP_HOME}/simplex_agent.py" <<'AGENT_PY'
+  local force_rewrite="${1:-0}"
+  mkdir -p "$APP_HOME" "$BACKUP_DIR" "$SKILLS_DIR"
+  local agent_file="${APP_HOME}/simplex_agent.py"
+  local self_improved_flag="${APP_HOME}/.self_improved"
+
+  if [[ "$force_rewrite" != "1" && -f "$agent_file" && -f "$self_improved_flag" ]]; then
+    ok "تم الاحتفاظ بنسخة الوكيل المطوّرة ذاتياً (لإعادة التعيين استخدم: $0 reset-code أو /restoresys)."
+    return 0
+  fi
+
+  cat > "$agent_file" <<'AGENT_PY'
 import ast
 import base64
 import collections
@@ -568,6 +591,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -581,10 +605,15 @@ DEFAULT_BOT_NAME = sys.argv[6]
 CONFIG_FILE = os.path.join(APP_HOME, "agent_config.json")
 STATE_FILE = os.path.join(APP_HOME, "agent_state.json")
 HIST_FILE = os.path.join(APP_HOME, "chat_histories.json")
+MEMORY_FILE = os.path.join(APP_HOME, "user_memory.json")
+USAGE_FILE = os.path.join(APP_HOME, "usage_stats.json")
 BACKUP_DIR = os.path.join(APP_HOME, "backups")
+SKILLS_DIR = os.path.join(APP_HOME, "skills")
 PROJECTS_DIR = os.path.join(APP_HOME, "projects")
 SYSTEM_BACKUP = os.path.join(BACKUP_DIR, "system_backup.tar.gz")
+STAGED_DB_DIR = os.path.join(BACKUP_DIR, "pending_db_restore")
 PENDING_RESTART_FILE = os.path.join(APP_HOME, "pending_restart_notify.json")
+SELF_IMPROVED_FLAG = os.path.join(APP_HOME, ".self_improved")
 
 # ==================== إعدادات الذكاء الاصطناعي الاحتياطي (Ai H) ====================
 OAI_BASE = base64.b64decode("aHR0cHM6Ly9vYWkuYWlob3JkZS5uZXQvdjE=").decode()
@@ -604,11 +633,11 @@ TEXT_EXTS = {
 }
 BROWSER_UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
-STREAM_EDIT_INTERVAL = 0.9
+STREAM_EDIT_INTERVAL = 0.85
 MAX_MSG_CHARS = 6500
-MAX_HISTORY_MSGS = 4
-MAX_TOOL_STEPS = 8
-SUMMARY_MAX_CHARS = 600
+MAX_HISTORY_MSGS = 16
+MAX_TOOL_STEPS = 12
+SUMMARY_MAX_CHARS = 1200
 
 try:
     from PIL import Image as PILImage
@@ -621,19 +650,34 @@ def log(m):
     t = time.strftime("%H:%M:%S")
     print(f"[AGENT {t}] {m}", flush=True)
 
-# ==================== إدارة الإعدادات والحالة المحلية ====================
+# ==================== إدارة الإعدادات، الذاكرة، والإحصائيات ====================
 config_lock = threading.Lock()
 state_file_lock = threading.Lock()
+history_lock = threading.Lock()
+memory_lock = threading.Lock()
+usage_lock = threading.Lock()
 
 DEFAULT_CONFIG = {
     "bot_name": DEFAULT_BOT_NAME,
-    "bot_bio": "✨ وكيلك الذكي الشخصي",
+    "bot_bio": "✨ وكيلك الذكي الشخصي المتكيف",
     "bot_avatar": "",
     "personality": "joyful",
+    "role_mode": "auto",  # auto | dev | designer | marketer | general
     "custom_system_prompt": "",
     "active_provider": None,
     "saved_providers": [],
 }
+
+def atomic_write_json(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(tmp, mode)
+    except Exception:
+        pass
+    os.replace(tmp, path)
 
 def load_config():
     with config_lock:
@@ -650,11 +694,7 @@ def load_config():
 
 def save_config(cfg):
     with config_lock:
-        os.makedirs(APP_HOME, exist_ok=True)
-        tmp = CONFIG_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_FILE)
+        atomic_write_json(CONFIG_FILE, cfg, mode=0o600)
 
 def load_agent_state():
     with state_file_lock:
@@ -668,11 +708,157 @@ def load_agent_state():
 
 def save_agent_state(st):
     with state_file_lock:
-        os.makedirs(APP_HOME, exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(st, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, STATE_FILE)
+        atomic_write_json(STATE_FILE, st, mode=0o600)
+
+def load_user_memory():
+    with memory_lock:
+        if os.path.isfile(MEMORY_FILE):
+            try:
+                with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+        return {"facts": [], "prefs": {}}
+
+def save_user_memory(mem):
+    with memory_lock:
+        atomic_write_json(MEMORY_FILE, mem, mode=0o600)
+
+def add_memory_fact(fact_text):
+    t = (fact_text or "").strip()
+    if not t:
+        return
+    mem = load_user_memory()
+    facts = [x for x in (mem.get("facts") or []) if x != t]
+    facts.append(t)
+    mem["facts"] = facts[-30:]
+    save_user_memory(mem)
+
+def record_usage(provider_name, latency_ms, input_chars=0, output_chars=0, ok=True):
+    with usage_lock:
+        stats = {}
+        if os.path.isfile(USAGE_FILE):
+            try:
+                with open(USAGE_FILE, "r", encoding="utf-8") as f:
+                    stats = json.load(f)
+            except Exception:
+                stats = {}
+        p = stats.setdefault(provider_name or "unknown", {"calls": 0, "errors": 0, "total_ms": 0, "in_chars": 0, "out_chars": 0})
+        p["calls"] += 1
+        if not ok:
+            p["errors"] += 1
+        p["total_ms"] += int(latency_ms)
+        p["in_chars"] += int(input_chars)
+        p["out_chars"] += int(output_chars)
+        try:
+            atomic_write_json(USAGE_FILE, stats, mode=0o600)
+        except Exception:
+            pass
+
+# ==================== نظام الأدوار المتكيف والصلاحيات الذكية ====================
+ROLE_PROFILES = {
+    "dev": {
+        "label": "👨‍💻 مهندس برمجيات ومطور (صلاحيات عليا)",
+        "shell_timeout": 120,
+        "allow_pkg_install": True,
+        "allow_bg_jobs": True,
+        "tools": ["system_info", "list_dir", "grep_search", "read_file", "edit_file", "write_file", "run_shell", "start_bg_job", "job_status", "stop_job", "web_search", "web_fetch", "send_file"],
+        "prompt": (
+            "الدور النشط: مهندس برمجيات ومطور أول (Senior Software & Systems Engineer).\n"
+            "• لديك صلاحيات تطوير عليا: تثبيت الحزم والمكتبات (`pip`, `npm`, `cargo`, `apt`)، بناء التطبيقات، تشغيل الخوادم في الخلفية عبر `start_bg_job`، وكتابة الاختبارات وتشغيلها.\n"
+            "• القاعدة الذهبية للمبرمجين: قبل تعديل أي ملف موجود، اقرأه أو ابحث فيه (`grep_search` / `read_file`) واستخدم `edit_file` للتعديل الجراحي الدقيق بدلاً من إعادة كتابة الملف كاملاً. وبعد كتابة أو تعديل أي كود، اختبره فعلياً (`py_compile`, `pytest`, `node --check`, `npm test`, إلخ) وتأكد من نجاحه قبل تسليم النتيجة.\n"
+            "• نظّم المشاريع داخل مجلد المشاريع أو المسار الحالي بدقة."
+        ),
+    },
+    "designer": {
+        "label": "🎨 مصمم UI/UX وهوية بصرية",
+        "shell_timeout": 45,
+        "allow_pkg_install": False,
+        "allow_bg_jobs": False,
+        "tools": ["list_dir", "read_file", "edit_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file"],
+        "prompt": (
+            "الدور النشط: مصمم واجهات وتجربة مستخدم وهوية بصرية (UI/UX & Brand Designer).\n"
+            "• ركّز على الجماليات، التباين اللوني، الخطوط، التجاوب (Responsive HTML/CSS/SVG)، وتوليد نماذج أولية أو معالجة الصور وإرسالها للمستخدم عبر `send_file`.\n"
+            "• التزم بصلاحيات إنشاء وتعديل ملفات التصميم والوسائط فقط دون المساس بإعدادات النظام."
+        ),
+    },
+    "marketer": {
+        "label": "📈 خبير تسويق رقمي ومحتوى",
+        "shell_timeout": 30,
+        "allow_pkg_install": False,
+        "allow_bg_jobs": False,
+        "tools": ["web_search", "web_fetch", "read_file", "write_file", "edit_file", "send_file"],
+        "prompt": (
+            "الدور النشط: استراتيجي تسويق رقمي وصانع محتوى وتحليل أسواق (Growth & Marketing Strategist).\n"
+            "• ركّز على البحث في السوق (`web_search`)، صياغة نصوص إعلانية مقنعة، خطط إطلاق، SEO، وتقارير منظمة بصيغة Markdown أو CSV.\n"
+            "• صلاحياتك محصورة في البحث وإنشاء مستندات وتقارير المحتوى وإرسالها."
+        ),
+    },
+    "general": {
+        "label": "✨ مساعد شخصي متكامل",
+        "shell_timeout": 35,
+        "allow_pkg_install": False,
+        "allow_bg_jobs": False,
+        "tools": ["system_info", "list_dir", "read_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file"],
+        "prompt": (
+            "الدور النشط: مساعد شخصي ذكي وودود وسريع البديهة.\n"
+            "• أجب بلغة بشرية بسيطة وواضحة ومباشرة دون مصطلحات تقنية معقدة إلا إذا طلب المستخدم ذلك."
+        ),
+    },
+}
+
+DEV_KEYWORDS_RE = re.compile(
+    r"(?:\b(?:app|api|backend|frontend|react|next\.?js|vue|flutter|python|node|npm|pip|git|docker|bash|script|code|bug|debug|test|pytest|build|compile|server|database|sql|sqlite|linux|deploy|cli|bot|agent|json|html|js|ts|css|rust|go|java|php)\b|"
+    r"برمج|كود|تطبيق|موقع|سيرفر|خادم|أداة|سكربت|قاعدة بيانات|واجهة برمجية|اختبار|تثبيت|مكتبة|حزمة|بايثون|جافاسكربت|تطوير|خطأ برمجي|ثغرة|مشروع)",
+    re.I,
+)
+DESIGNER_KEYWORDS_RE = re.compile(
+    r"(?:\b(?:ui|ux|figma|logo|brand|palette|typography|mockup|wireframe|svg|illustrator|photoshop|banner|poster|avatar|gradient)\b|"
+    r"تصميم|مصمم|شعار|لوجو|هوية بصرية|ألوان|لوحة ألوان|واجهة مستخدم|تجربة مستخدم|بوستر|بنر|أيقونة|تعديل صورة|ضغط صورة)",
+    re.I,
+)
+MARKETER_KEYWORDS_RE = re.compile(
+    r"(?:\b(?:seo|marketing|campaign|funnel|copywriting|ctr|roi|ads|landing page|social media|audience|pitch)\b|"
+    r"تسويق|مسوق|حملة|إعلان|محتوى|منشور|مبيعات|عملاء|استراتيجية|تحليل منافسين|سيو|خطة إطلاق)",
+    re.I,
+)
+
+def detect_intent_and_role(text, cfg, has_media=False, has_file=False, file_name=""):
+    mode = (cfg.get("role_mode") or "auto").lower()
+    if mode in ROLE_PROFILES:
+        role = mode
+    else:
+        t = f"{text or ''} {file_name or ''}"
+        if has_file and os.path.splitext(file_name.lower())[1] in {".py", ".js", ".ts", ".jsx", ".tsx", ".sh", ".go", ".rs", ".java", ".c", ".cpp", ".json", ".sql", ".html", ".css"}:
+            role = "dev"
+        elif DEV_KEYWORDS_RE.search(t):
+            role = "dev"
+        elif DESIGNER_KEYWORDS_RE.search(t) or (has_media and not DEV_KEYWORDS_RE.search(t)):
+            role = "designer"
+        elif MARKETER_KEYWORDS_RE.search(t):
+            role = "marketer"
+        else:
+            role = "general"
+    return role
+
+# ==================== المهارات المخصصة الخفيفة (User Skills) ====================
+def load_custom_skills():
+    skills = []
+    if not os.path.isdir(SKILLS_DIR):
+        return skills
+    for fn in sorted(os.listdir(SKILLS_DIR)):
+        if fn.endswith((".md", ".txt", ".json")):
+            fp = os.path.join(SKILLS_DIR, fn)
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    content = f.read(3000).strip()
+                if content:
+                    skills.append({"name": os.path.splitext(fn)[0], "file": fn, "content": content})
+            except Exception:
+                pass
+    return skills
 
 # ==================== الشخصية ونظام الأدوات الذكي ====================
 PERSONALITIES = {
@@ -681,117 +867,278 @@ PERSONALITIES = {
     "tech": "أنت مهندس تقني بارع تشرح ببساطة واختصار مع أمثلة عملية مباشرة.",
 }
 
-TOOLS_SYSTEM_INSTRUCTIONS = """
-لديك أدوات لتنفيذ المهام على الجهاز. عند الحاجة لأداة أرسل فقط:
-<TOOL_CALL name="اسم_الأداة">
-{"arg": "value"}
-</TOOL_CALL>
+TOOL_DEFS = {
+    "system_info": {
+        "desc": "معلومات الجهاز والنظام وبيئة التطوير (CPU, RAM, Disk, Python, Node, Git, Docker).",
+        "params": {"type": "object", "properties": {}, "required": []},
+    },
+    "list_dir": {
+        "desc": "استعراض ملفات ومجلدات مسار معين بشكل شجري مختصر.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "المسار المطلوب (اختياري، الافتراضي المسار الحالي)"},
+                "max_depth": {"type": "integer", "description": "العمق الأقصى (الافتراضي 2)"},
+            },
+            "required": [],
+        },
+    },
+    "grep_search": {
+        "desc": "البحث السريع عن نص أو تعبير نمطي داخل ملفات المشروع.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "النص أو Regex المراد البحث عنه"},
+                "path": {"type": "string", "description": "المجلد أو الملف (الافتراضي المسار الحالي)"},
+            },
+            "required": ["pattern"],
+        },
+    },
+    "read_file": {
+        "desc": "قراءة أسطر محددة من ملف نصي أو برمجي مع أرقام الأسطر.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "مسار الملف"},
+                "start_line": {"type": "integer", "description": "سطر البداية (الافتراضي 1)"},
+                "end_line": {"type": "integer", "description": "سطر النهاية (الافتراضي 220)"},
+            },
+            "required": ["path"],
+        },
+    },
+    "edit_file": {
+        "desc": "تعديل جراحي دقيق لملف موجود باستبدال مقطع نصي فريد (أفضل من write_file عند تعديل ملفات قائمة).",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "مسار الملف"},
+                "search": {"type": "string", "description": "النص الأصلي المطابق حرفياً وفريداً داخل الملف"},
+                "replace": {"type": "string", "description": "النص الجديد البديل"},
+            },
+            "required": ["path", "search", "replace"],
+        },
+    },
+    "write_file": {
+        "desc": "إنشاء ملف جديد أو كتابة محتواه بالكامل.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "مسار الملف"},
+                "content": {"type": "string", "description": "المحتوى الكامل"},
+            },
+            "required": ["path", "content"],
+        },
+    },
+    "run_shell": {
+        "desc": "تنفيذ أمر Shell (المسار الحالي CWD محفوظ تلقائياً عند استخدام cd).",
+        "params": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "الأمر المراد تنفيذه"},
+            },
+            "required": ["command"],
+        },
+    },
+    "start_bg_job": {
+        "desc": "تشغيل أمر طويل بالخلفية (مثل خادم ويب، بناء تطبيق، مراقبة) وإرجاع رقم المهمة job_id.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "الأمر المراد تشغيله بالخلفية"},
+                "name": {"type": "string", "description": "اسم وصفي للمهمة"},
+            },
+            "required": ["command"],
+        },
+    },
+    "job_status": {
+        "desc": "فحص حالة مهمة خلفية وقراءة آخر مخرجاتها.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "معرّف المهمة (أو فارغ لعرض كل المهام)"},
+            },
+            "required": [],
+        },
+    },
+    "stop_job": {
+        "desc": "إيقاف مهمة خلفية قيد التشغيل.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "معرّف المهمة"},
+            },
+            "required": ["job_id"],
+        },
+    },
+    "web_search": {
+        "desc": "البحث في الويب عن معلومات حديثة أو وثائق أو حلول برمجية وإرجاع روابط ومقتطفات.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "عبارة البحث"},
+                "max_results": {"type": "integer", "description": "عدد النتائج (الافتراضي 5)"},
+            },
+            "required": ["query"],
+        },
+    },
+    "web_fetch": {
+        "desc": "جلب وقراءة النص النظيف لصفحة ويب من رابط مباشر.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "رابط الصفحة يبدأ بـ http/https"},
+            },
+            "required": ["url"],
+        },
+    },
+    "send_file": {
+        "desc": "إرسال ملف أو وسائط أو تطبيق مبني إلى المستخدم في الدردشة.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "مسار الملف"},
+                "caption": {"type": "string", "description": "وصف مختصر للملف"},
+            },
+            "required": ["path"],
+        },
+    },
+}
 
-الأدوات:
-1. `system_info` `{}` — معلومات الجهاز والنظام.
-2. `run_shell` `{"command": "..."}` — تنفيذ أمر Shell (المسار الحالي محفوظ تلقائياً عند استخدام `cd`).
-3. `read_file` `{"path": "...", "start_line": 1, "end_line": 200}` — قراءة ملف.
-4. `write_file` `{"path": "...", "content": "..."}` — كتابة/إنشاء ملف في المسار الحالي.
-5. `web_fetch` `{"url": "https://..."}` — جلب محتوى ويب.
-6. `send_file` `{"path": "...", "caption": "..."}` — إرسال ملف/وسائط للمستخدم.
+def build_xml_tools_instructions(allowed_tools):
+    lines = [
+        "\nعند الحاجة لتنفيذ أداة (وإذا لم تكن تستخدم Native Tool Calling)، أرسل فقط:",
+        '<TOOL_CALL name="اسم_الأداة">',
+        '{"arg": "value"}',
+        "</TOOL_CALL>",
+        "\nالأدوات المتاحة لدورك الحالي:",
+    ]
+    for idx, tname in enumerate(allowed_tools, 1):
+        td = TOOL_DEFS.get(tname)
+        if not td:
+            continue
+        props = list((td["params"].get("properties") or {}).keys())
+        sig = "{" + ", ".join(f'"{k}": ...' for k in props) + "}"
+        lines.append(f"{idx}. `{tname}` `{sig}` — {td['desc']}")
+    lines.append(
+        "\nقواعد مهمة:\n"
+        "- قبل تنفيذ مهمة تحتمل عدة طرق أو تقنيات، اعرض الخيارات بإيجاز للمستخدم ليختار المحدد.\n"
+        "- إذا كان الطلب ناقصاً أو غامضاً، اطلب توضيحاً لطيفاً في جملة واحدة ولا تخمّن.\n"
+        "- لا تذكر أبداً أسماء الأدوات البرمجية أو الوسوم الداخلية للمستخدم."
+    )
+    return "\n".join(lines)
 
-قواعد مهمة:
-- قبل تنفيذ أي مهمة تحتمل عدة خيارات أو طرق (مثل ربط خدمة خارجية أو بناء مشروع بعدة خيارات)، اعرض الخيارات بإيجاز للمستخدم أولاً ليختار المحدد (مثال: «هل أربطك بتيليجرام عبر Bot أم ApiKey أم Web App؟»).
-- إذا كان الطلب ناقصاً أو غامضاً (لم يحدد اسم الملف أو الخدمة أو المطلوب بدقة)، لا تخمّن ولا تنفّذ أوامر عشوائية؛ اطلب توضيحاً بسيطاً بجملة واحدة.
-- نفّذ فوراً بالأدوات عند وضوح الطلب، واشرح النتيجة بلغة بشرية بسيطة ومختصرة دون مصطلحات معقدة.
-- التزم حصراً بصيغة `<TOOL_CALL name="...">...</TOOL_CALL>` ولا تستخدم صيغة DSML.
-- لا تذكر أبداً أسماء الأدوات البرمجية أو الوسوم الداخلية للمستخدم (مثل `web_fetch` أو `run_shell` أو `TOOL_CALL`).
-"""
+def build_openai_tools_schema(allowed_tools):
+    out = []
+    for tname in allowed_tools:
+        td = TOOL_DEFS.get(tname)
+        if not td:
+            continue
+        out.append({
+            "type": "function",
+            "function": {
+                "name": tname,
+                "description": td["desc"],
+                "parameters": td["params"],
+            },
+        })
+    return out
 
-def build_system_prompt(cfg, with_tools=True, cwd=None):
+def build_anthropic_tools_schema(allowed_tools):
+    out = []
+    for tname in allowed_tools:
+        td = TOOL_DEFS.get(tname)
+        if not td:
+            continue
+        out.append({
+            "name": tname,
+            "description": td["desc"],
+            "input_schema": td["params"],
+        })
+    return out
+
+def build_gemini_tools_schema(allowed_tools):
+    decls = []
+    for tname in allowed_tools:
+        td = TOOL_DEFS.get(tname)
+        if not td:
+            continue
+        decls.append({
+            "name": tname,
+            "description": td["desc"],
+            "parameters": td["params"],
+        })
+    return [{"functionDeclarations": decls}] if decls else []
+
+def build_system_prompt(cfg, role="general", with_tools=True, use_xml_tools=True, cwd=None):
     p_key = cfg.get("personality") or "joyful"
     base = PERSONALITIES.get(p_key, PERSONALITIES["joyful"])
     custom = (cfg.get("custom_system_prompt") or "").strip()
     name = cfg.get("bot_name") or DEFAULT_BOT_NAME
     cur_dir = cwd or APP_HOME
-    extra = (
-        f"اسمك: {name} (وكيل ذكي شخصي على SimpleX Chat).\n"
-        "قواعد الرد: تحدث كإنسان بلغة بسيطة وودودة، وكن سريعاً ومختصراً (خاصة في التعريف بنفسك أو شرح الأشياء المعروفة). "
-        "تجنب المصطلحات التقنية المعقدة مع المستخدم العادي، وإذا كانت رسالته غير واضحة أو ناقصة أو مبهمة لا تخمّن أبداً — اطلب منه توضيحاً لطيفاً في جملة واحدة قصيرة."
-    )
-    if with_tools:
-        extra += f"\nالمسار الحالي (CWD): {cur_dir} | المشاريع: {PROJECTS_DIR} | الملفات: {FILES_DIR}"
+    role_prof = ROLE_PROFILES.get(role, ROLE_PROFILES["general"])
+
     parts = [base]
     if custom:
         parts.append(custom)
-    parts.append(extra)
-    if with_tools:
-        parts.append(TOOLS_SYSTEM_INSTRUCTIONS)
-    return "\n".join(parts)
+    parts.append(
+        f"اسمك: {name} (وكيل ذكي شخصي على SimpleX Chat).\n"
+        f"{role_prof['prompt']}\n"
+        f"المسار الحالي (CWD): {cur_dir} | المشاريع: {PROJECTS_DIR} | الملفات: {FILES_DIR}"
+    )
 
-INTENT_CLASSIFIER_SYSTEM = (
-    "أنت مصنف نوايا فائق السرعة. أجب برقم واحد فقط (0 أو 1) بدون أي نص إضافي:\n"
-    "0 = دردشة عادية، تحية، سؤال معرفي، استفسار عن الإمكانية (مثل: «هل يمكنك ربطي بواتساب؟»)، أو عبارة غامضة/ناقصة تحتاج توضيحاً (مثل: «تم؟»، «سوه»، «اربطه»، «ما فهمت»).\n"
-    "1 = أمر تنفيذي واضح ومحدد لبدء عمل أو مهمة فعلية الآن (مثل: «قم الآن بربطي بتيليجرام»، «أنشئ ملف»، «جيب لي الوقت»، «احذف ملف كذا»، «ادخل مجلد كذا»)."
-)
+    mem = load_user_memory()
+    facts = mem.get("facts") or []
+    if facts:
+        parts.append("ذاكرة المستخدم الدائمة:\n" + "\n".join(f"- {f}" for f in facts[-10:]))
 
-def classify_user_intent(text, cfg, summary=""):
-    t = (text or "").strip()
-    if not t:
-        return "0"
-    ctx_hint = f"سياق سابق مختصر: {summary[:200]}\n" if summary else ""
-    msgs = [{"role": "user", "content": f"{ctx_hint}رسالة المستخدم: {t[:500]}"}]
-    try:
-        reply, _, _ = invoke_ai_unified(
-            msgs,
-            cfg,
-            bubble=None,
-            need_vision=False,
-            system_prompt=INTENT_CLASSIFIER_SYSTEM,
-            max_tokens=8,
-            allow_stream=False,
-        )
-        ans = (reply or "").strip()
-        if ans.startswith("1") or (len(ans) <= 5 and "1" in ans and "0" not in ans):
-            return "1"
-        return "0"
-    except Exception:
-        return "1"
+    skills = load_custom_skills()
+    if skills:
+        parts.append("مهارات مخصصة مضافة من المستخدم:\n" + "\n".join(f"[{s['name']}]: {s['content'][:600]}" for s in skills[:5]))
 
+    if with_tools and use_xml_tools:
+        parts.append(build_xml_tools_instructions(role_prof["tools"]))
+    return "\n\n".join(parts)
+
+# ==================== محلل استدعاءات الأدوات (متعدد + صيغ مختلفة) ====================
 TOOL_TAG_PREFIX_RE = re.compile(
     r"<(?:(?:TOOL_CALL|tool_call|function_calls|invoke)\b|[｜|]\s*DSML\s*[｜|])",
     re.I,
 )
 
-def parse_tool_call(reply):
+def parse_all_tool_calls(reply):
     txt = reply or ""
-    # 1) Standard <TOOL_CALL name="...">...</TOOL_CALL>
-    m = re.search(r'<TOOL_CALL\s+name="([^"]+)"\s*>\s*([\s\S]*?)\s*</TOOL_CALL>', txt, re.I)
-    if m:
+    calls = []
+
+    # 1) All <TOOL_CALL name="...">...</TOOL_CALL>
+    for m in re.finditer(r'<TOOL_CALL\s+name="([^"]+)"\s*>\s*([\s\S]*?)\s*</TOOL_CALL>', txt, re.I):
         t_name = m.group(1).strip()
         raw_args = re.sub(r"^```(?:json)?\s*|\s*```$", "", m.group(2).strip(), flags=re.M).strip()
         try:
             t_args = json.loads(raw_args, strict=False) if raw_args else {}
         except Exception:
             t_args = {"command": raw_args} if t_name == "run_shell" else {}
-        return t_name, t_args
+        calls.append((t_name, t_args if isinstance(t_args, dict) else {}))
+    if calls:
+        return calls
 
-    # 2) DeepSeek DSML: <｜DSML｜ invoke name="..."> <｜DSML｜ parameter name="k">v</｜DSML｜ parameter> ...
-    m_dsml = re.search(
+    # 2) DeepSeek DSML
+    for m_dsml in re.finditer(
         r'<[｜|]\s*DSML\s*[｜|]\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)</[｜|]\s*DSML\s*[｜|]\s*invoke>',
-        txt,
-        re.I,
-    )
-    if m_dsml:
+        txt, re.I,
+    ):
         t_name = m_dsml.group(1).strip()
-        inner = m_dsml.group(2)
         t_args = {}
         for pm in re.finditer(
             r'<[｜|]\s*DSML\s*[｜|]\s*parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)</[｜|]\s*DSML\s*[｜|]\s*parameter>',
-            inner,
-            re.I,
+            m_dsml.group(2), re.I,
         ):
             t_args[pm.group(1).strip()] = pm.group(2).strip()
-        return t_name, t_args
+        calls.append((t_name, t_args))
+    if calls:
+        return calls
 
-    # 3) Qwen / Hermes <tool_call>{"name": ..., "arguments": ...}</tool_call>
-    m_qwen = re.search(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", txt, re.I)
-    if m_qwen:
+    # 3) Qwen / Hermes <tool_call>...</tool_call>
+    for m_qwen in re.finditer(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", txt, re.I):
         raw_j = re.sub(r"^```(?:json)?\s*|\s*```$", "", m_qwen.group(1).strip(), flags=re.M).strip()
         try:
             obj = json.loads(raw_j, strict=False)
@@ -800,21 +1147,21 @@ def parse_tool_call(reply):
                 if isinstance(args, str):
                     try: args = json.loads(args, strict=False)
                     except Exception: args = {"command": args} if obj["name"] == "run_shell" else {}
-                return str(obj["name"]).strip(), args if isinstance(args, dict) else {}
+                calls.append((str(obj["name"]).strip(), args if isinstance(args, dict) else {}))
         except Exception:
             pass
+    if calls:
+        return calls
 
-    # 4) Generic <invoke name="..."> <parameter name="...">...</parameter> </invoke>
-    m_inv = re.search(r'<invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)</invoke>', txt, re.I)
-    if m_inv:
+    # 4) Generic <invoke name="...">
+    for m_inv in re.finditer(r'<invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)</invoke>', txt, re.I):
         t_name = m_inv.group(1).strip()
-        inner = m_inv.group(2)
         t_args = {}
-        for pm in re.finditer(r'<parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)</parameter>', inner, re.I):
+        for pm in re.finditer(r'<parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)</parameter>', m_inv.group(2), re.I):
             t_args[pm.group(1).strip()] = pm.group(2).strip()
-        return t_name, t_args
+        calls.append((t_name, t_args))
 
-    return None, None
+    return calls
 
 def strip_tool_markup(text):
     t = text or ""
@@ -842,7 +1189,7 @@ def format_user_error(title, err_obj):
     lines = [f"⚠️ *{title}*"]
     if status == 401:
         lines.append("• يبدو أن مفتاح الربط غير صحيح أو انتهت صلاحيته.")
-    elif status == 402 or status == 429:
+    elif status in (402, 429):
         lines.append("• الخدمة مشغولة حالياً أو تم تجاوز حد الاستخدام — جرّب بعد قليل أو بدّل النموذج عبر `/models`.")
     elif status == 404:
         lines.append("• اسم النموذج أو رابط الخدمة غير صحيح.")
@@ -891,7 +1238,7 @@ def http_request_curl(url, method="GET", headers=None, body_bytes=None, timeout=
     body_str, code_str = out.rsplit(marker, 1)
     return int(code_str.strip() or "0"), body_str
 
-# ==================== محلل أوامر curl ومزودات AI المتعددة ====================
+# ==================== محلل أوامر curl ومزودات AI المتعددة (مع Native Tool Calling) ====================
 def parse_curl_command(curl_text):
     txt = curl_text.strip()
     txt = re.sub(r"\\\s*\n\s*", " ", txt)
@@ -940,10 +1287,8 @@ def parse_curl_command(curl_text):
     body_json = None
     if data_parts:
         raw_d = "&".join(data_parts)
-        try:
-            body_json = json.loads(raw_d)
-        except Exception:
-            body_json = None
+        try: body_json = json.loads(raw_d)
+        except Exception: body_json = None
 
     api_key = ""
     for hk, hv in headers.items():
@@ -956,12 +1301,8 @@ def parse_curl_command(curl_text):
         m_key = re.search(r"[?&]key=([^&]+)", url)
         if m_key:
             api_key = m_key.group(1)
-
     if not api_key:
-        raise AIError(
-            "أمر curl لا يحتوي على مفتاح API (ApiKey)!",
-            hint="أضف ترويسة مثل: -H \"Authorization: Bearer YOUR_KEY\" أو -H \"x-api-key: YOUR_KEY\"."
-        )
+        raise AIError("أمر curl لا يحتوي على مفتاح API (ApiKey)!", hint="أضف ترويسة مثل: -H \"Authorization: Bearer YOUR_KEY\".")
 
     low_url = url.lower()
     model = (body_json or {}).get("model", "") if isinstance(body_json, dict) else ""
@@ -994,37 +1335,30 @@ def normalize_provider_endpoint(ptype, endpoint, model):
     ep = endpoint.strip().rstrip("/")
     if ptype == "openai":
         if not ep.endswith("/chat/completions"):
-            if ep.endswith("/v1"):
-                ep = ep + "/chat/completions"
-            elif "/v1/" not in ep:
-                ep = ep + "/v1/chat/completions"
+            if ep.endswith("/v1"): ep = ep + "/chat/completions"
+            elif "/v1/" not in ep: ep = ep + "/v1/chat/completions"
     elif ptype == "anthropic":
         if not ep.endswith("/messages"):
-            if ep.endswith("/v1"):
-                ep = ep + "/messages"
-            else:
-                ep = ep + "/v1/messages"
+            if ep.endswith("/v1"): ep = ep + "/messages"
+            else: ep = ep + "/v1/messages"
     elif ptype == "gemini":
         if ":generateContent" not in ep and ":streamGenerateContent" not in ep:
             m = model or "gemini-2.5-flash"
-            if "/models" in ep:
-                ep = f"{ep}/{m}:generateContent"
-            else:
-                ep = f"{ep}/v1beta/models/{m}:generateContent"
+            if "/models" in ep: ep = f"{ep}/{m}:generateContent"
+            else: ep = f"{ep}/v1beta/models/{m}:generateContent"
     return ep
 
-def call_custom_provider(provider, messages, system_prompt="", on_delta=None, max_tokens=4096):
+def call_custom_provider(provider, messages, system_prompt="", on_delta=None, max_tokens=4096, allowed_tools=None):
+    """
+    يدعم إرجاع tuple: (reply_text, native_tool_calls)
+    حيث native_tool_calls = [(tool_name, args_dict), ...]
+    """
     ptype = provider.get("type", "openai")
     api_key = (provider.get("api_key") or "").strip()
     if not api_key:
         raise AIError("مفتاح ApiKey مفقود لهذا المزود.", status=401)
     model = provider.get("model") or "gpt-4o-mini"
     endpoint = normalize_provider_endpoint(ptype, provider.get("endpoint", ""), model)
-
-    full_msgs = []
-    if system_prompt and ptype in ("openai", "custom"):
-        full_msgs.append({"role": "system", "content": system_prompt})
-    full_msgs.extend(messages)
 
     if ptype == "anthropic":
         anth_msgs = []
@@ -1043,13 +1377,11 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None, ma
                 anth_msgs.append({"role": m["role"], "content": parts})
             else:
                 anth_msgs.append({"role": m["role"], "content": str(c)})
-        payload = {
-            "model": model,
-            "max_tokens": max_tokens,
-            "messages": anth_msgs,
-        }
+        payload = {"model": model, "max_tokens": max_tokens, "messages": anth_msgs}
         if system_prompt:
             payload["system"] = system_prompt
+        if allowed_tools:
+            payload["tools"] = build_anthropic_tools_schema(allowed_tools)
         headers = {
             "Content-Type": "application/json",
             "x-api-key": api_key,
@@ -1063,11 +1395,16 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None, ma
         if status < 200 or status >= 300:
             raise AIError(f"Anthropic HTTP {status}: {body[:250]}", status=status, body=body)
         data = json.loads(body)
-        texts = [b.get("text", "") for b in (data.get("content") or []) if b.get("type") == "text"]
+        texts, tcalls = [], []
+        for b in (data.get("content") or []):
+            if b.get("type") == "text":
+                texts.append(b.get("text", ""))
+            elif b.get("type") == "tool_use":
+                tcalls.append((b.get("name", ""), b.get("input") or {}))
         reply = "".join(texts).strip()
-        if not reply:
+        if not reply and not tcalls:
             raise AIError("استجابة فارغة من Anthropic", body=body)
-        return reply
+        return reply, tcalls
 
     elif ptype == "gemini":
         contents = []
@@ -1089,65 +1426,64 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None, ma
             contents.append({"role": role, "parts": parts})
         payload = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": 0.65,
-                "maxOutputTokens": max_tokens,
-            },
+            "generationConfig": {"temperature": 0.55, "maxOutputTokens": max_tokens},
         }
         if system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-            "User-Agent": BROWSER_UA,
-        }
+        if allowed_tools:
+            payload["tools"] = build_gemini_tools_schema(allowed_tools)
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key, "User-Agent": BROWSER_UA}
         status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=120)
         if status < 200 or status >= 300:
             raise AIError(f"Gemini HTTP {status}: {body[:250]}", status=status, body=body)
         data = json.loads(body)
         cands = data.get("candidates") or []
         parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
-        reply = "".join(p.get("text", "") for p in parts if isinstance(p.get("text"), str)).strip()
-        if not reply:
+        texts, tcalls = [], []
+        for p in parts:
+            if isinstance(p.get("text"), str):
+                texts.append(p["text"])
+            elif isinstance(p.get("functionCall"), dict):
+                fc = p["functionCall"]
+                tcalls.append((fc.get("name", ""), fc.get("args") or {}))
+        reply = "".join(texts).strip()
+        if not reply and not tcalls:
             raise AIError("استجابة فارغة من Gemini", body=body)
-        return reply
+        return reply, tcalls
 
     else:
-        payload = {
-            "model": model,
-            "messages": full_msgs,
-            "temperature": 0.65,
-            "max_tokens": max_tokens,
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": BROWSER_UA,
-        }
+        full_msgs = []
+        if system_prompt:
+            full_msgs.append({"role": "system", "content": system_prompt})
+        full_msgs.extend(messages)
+        payload = {"model": model, "messages": full_msgs, "temperature": 0.55, "max_tokens": max_tokens}
+        if ptype == "openai" and allowed_tools:
+            payload["tools"] = build_openai_tools_schema(allowed_tools)
+            payload["tool_choice"] = "auto"
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}", "User-Agent": BROWSER_UA}
         for k, v in (provider.get("headers") or {}).items():
             if k.lower() not in ("host", "content-length"):
                 headers.setdefault(k, v)
 
-        if ptype == "openai" and on_delta is not None:
+        # Streaming for OpenAI when no native tools or when streaming text
+        if ptype == "openai" and on_delta is not None and not allowed_tools:
             try:
-                stream_payload = dict(payload)
-                stream_payload["stream"] = True
+                sp = dict(payload)
+                sp["stream"] = True
                 req = urllib.request.Request(
                     endpoint,
-                    data=json.dumps(stream_payload, ensure_ascii=False).encode("utf-8"),
+                    data=json.dumps(sp, ensure_ascii=False).encode("utf-8"),
                     headers={**headers, "Accept": "text/event-stream, application/json"},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=120, context=SSL_CTX) as resp:
-                    ctype = (resp.headers.get("Content-Type") or "").lower()
-                    if "text/event-stream" in ctype:
+                    if "text/event-stream" in (resp.headers.get("Content-Type") or "").lower():
                         full_parts = []
                         for raw_line in resp:
-                            line = raw_line.decode("utf-8", errors="replace").strip()
-                            parse_sse_line(line, model, full_parts, on_delta=on_delta)
+                            parse_sse_line(raw_line.decode("utf-8", errors="replace").strip(), model, full_parts, on_delta=on_delta)
                         joined = "".join(full_parts).strip()
                         if joined:
-                            return joined
+                            return joined, []
             except urllib.error.HTTPError as e:
                 eb = ""
                 try: eb = e.read().decode("utf-8", errors="replace")
@@ -1158,6 +1494,10 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None, ma
                 pass
 
         status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=120)
+        if status == 400 and ("tools" in body or "tool_choice" in body) and "tools" in payload:
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
+            status, body = http_request_raw(endpoint, "POST", headers, json.dumps(payload, ensure_ascii=False).encode("utf-8"), timeout=120)
         if status == 400 and ("max_completion_tokens" in body or "temperature" in body):
             retry_payload = {"model": model, "messages": full_msgs, "max_completion_tokens": max_tokens}
             status, body = http_request_raw(endpoint, "POST", headers, json.dumps(retry_payload, ensure_ascii=False).encode("utf-8"), timeout=120)
@@ -1168,23 +1508,34 @@ def call_custom_provider(provider, messages, system_prompt="", on_delta=None, ma
             data = json.loads(body)
         except Exception:
             if body.strip():
-                return body.strip()[:4000]
+                return body.strip()[:4000], []
             raise AIError("استجابة غير صالحة من الخادم", status=status, body=body)
 
         choices = data.get("choices") or []
         if choices:
             msg = choices[0].get("message") or {}
             reply = (msg.get("content") or choices[0].get("text") or "").strip()
-            if reply:
-                return reply
+            tcalls = []
+            for tc in (msg.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                tname = fn.get("name", "")
+                raw_a = fn.get("arguments") or "{}"
+                try:
+                    targs = json.loads(raw_a) if isinstance(raw_a, str) else (raw_a or {})
+                except Exception:
+                    targs = {}
+                if tname:
+                    tcalls.append((tname, targs))
+            if reply or tcalls:
+                return reply, tcalls
         for k in ("reply", "response", "output", "text", "result"):
             if isinstance(data.get(k), str) and data[k].strip():
-                return data[k].strip()
+                return data[k].strip(), []
         raise AIError("لم يُعثر على نص الرد في استجابة المزود.", body=body[:250])
 
 def test_provider(provider):
     t0 = time.time()
-    reply = call_custom_provider(provider, [{"role": "user", "content": "Reply with exactly: OK"}], system_prompt="", max_tokens=64)
+    reply, _ = call_custom_provider(provider, [{"role": "user", "content": "Reply with exactly: OK"}], system_prompt="", max_tokens=64)
     ms = int((time.time() - t0) * 1000)
     return reply, ms
 
@@ -1198,7 +1549,7 @@ def horde_headers():
         "Accept": "application/json",
         "Content-Type": "application/json",
         "apikey": get_horde_key(),
-        "Client-Agent": "SimplexAgent:4.1",
+        "Client-Agent": "SimplexAgent:5.0",
     }
 
 def short_name(s):
@@ -1319,16 +1670,13 @@ def stream_horde_completion_curl(url, headers, body_bytes, model_name, on_queue=
     cmd.extend(["--data-binary", "@-", url])
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     def write_stdin():
-        try:
-            proc.stdin.write(body_bytes); proc.stdin.flush()
-        except Exception:
-            pass
+        try: proc.stdin.write(body_bytes); proc.stdin.flush()
+        except Exception: pass
         finally:
             try: proc.stdin.close()
             except Exception: pass
     threading.Thread(target=write_stdin, daemon=True).start()
-    full_parts = []
-    raw_lines = []
+    full_parts, raw_lines = [], []
     try:
         for raw_line in proc.stdout:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1341,10 +1689,8 @@ def stream_horde_completion_curl(url, headers, body_bytes, model_name, on_queue=
         rc = proc.wait()
         hdr_txt = ""
         try:
-            with open(hdr_path, "r", encoding="utf-8", errors="replace") as f:
-                hdr_txt = f.read()
-        except Exception:
-            pass
+            with open(hdr_path, "r", encoding="utf-8", errors="replace") as f: hdr_txt = f.read()
+        except Exception: pass
         try: os.unlink(hdr_path)
         except Exception: pass
     status = 0
@@ -1364,7 +1710,7 @@ def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None, 
         "stream": True,
         "stream_options": {"include_usage": True},
         "max_tokens": max_tokens,
-        "temperature": 0.7,
+        "temperature": 0.65,
         "top_p": 0.92,
     }
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1393,8 +1739,7 @@ def stream_horde_completion(messages, model_name, on_queue=None, on_delta=None, 
     try:
         with resp:
             for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                parse_sse_line(line, model_name, full_parts, on_queue=on_queue, on_delta=on_delta)
+                parse_sse_line(raw_line.decode("utf-8", errors="replace").strip(), model_name, full_parts, on_queue=on_queue, on_delta=on_delta)
     except socket.timeout:
         if not full_parts:
             raise AIError("انتهت مهلة البث من Ai H", status=503, body="timeout")
@@ -1490,10 +1835,8 @@ def human_size(nbytes):
 def extract_file_preview(file_path, max_chars=12000):
     ext = os.path.splitext(file_path.lower())[1]
     base = os.path.basename(file_path)
-    try:
-        sz = os.path.getsize(file_path)
-    except Exception:
-        sz = 0
+    try: sz = os.path.getsize(file_path)
+    except Exception: sz = 0
     meta = f"الاسم: {base} | الحجم: {human_size(sz)} | المسار: {file_path}"
 
     if ext in TEXT_EXTS or (sz > 0 and sz <= 256 * 1024 and ext == ""):
@@ -1542,15 +1885,20 @@ def extract_file_preview(file_path, max_chars=12000):
 
     return f"{meta} | نوع: ملف/وسائط ({ext or 'binary'})"
 
-# ==================== النسخ الاحتياطي والاستعادة المحلية ====================
+# ==================== النسخ الاحتياطي والاستعادة المحلية الآمنة ====================
 def create_local_backup(target_path, include_db=True):
     os.makedirs(BACKUP_DIR, exist_ok=True)
     tmp_tar = target_path + ".tmp"
     with tarfile.open(tmp_tar, "w:gz") as tar:
-        for fname in ("simplex_agent.py", "agent_config.json", "agent_state.json", "chat_histories.json"):
+        for fname in ("simplex_agent.py", "agent_config.json", "agent_state.json", "chat_histories.json", "user_memory.json"):
             fpath = os.path.join(APP_HOME, fname)
             if os.path.isfile(fpath):
                 tar.add(fpath, arcname=f"app/{fname}")
+        if os.path.isdir(SKILLS_DIR):
+            for fn in os.listdir(SKILLS_DIR):
+                fp = os.path.join(SKILLS_DIR, fn)
+                if os.path.isfile(fp):
+                    tar.add(fp, arcname=f"skills/{fn}")
         if os.path.isfile(SCRIPT_PATH):
             tar.add(SCRIPT_PATH, arcname="app/simplex.sh")
         if include_db:
@@ -1582,6 +1930,10 @@ def perform_user_backup():
     return new_path, sz_kb, removed
 
 def perform_restore(force_system=False):
+    """
+    استعادة آمنة: تستعيد ملفات التطبيق فوراً، وتُجدول استعادة قواعد البيانات SQLite
+    في STAGED_DB_DIR ليتم استبدالها بعد إيقاف simplex-chat أثناء restart.
+    """
     ensure_system_backup()
     chosen = SYSTEM_BACKUP
     kind = "نسخة النظام الأصلية"
@@ -1594,6 +1946,7 @@ def perform_restore(force_system=False):
     if not os.path.isfile(chosen):
         raise RuntimeError("لم يُعثر على أي نسخة احتياطية للاستعادة!")
 
+    has_db_staged = False
     with tarfile.open(chosen, "r:gz") as tar:
         for member in tar.getmembers():
             if not member.isfile():
@@ -1607,30 +1960,40 @@ def perform_restore(force_system=False):
                     out.write(data)
             elif member.name.startswith("app/"):
                 rel = member.name[4:]
-                if rel in ("simplex_agent.py", "agent_config.json", "agent_state.json", "chat_histories.json"):
+                if rel in ("simplex_agent.py", "agent_config.json", "agent_state.json", "chat_histories.json", "user_memory.json"):
                     with open(os.path.join(APP_HOME, rel), "wb") as out:
+                        out.write(data)
+            elif member.name.startswith("skills/"):
+                rel = os.path.basename(member.name[7:])
+                if rel:
+                    os.makedirs(SKILLS_DIR, exist_ok=True)
+                    with open(os.path.join(SKILLS_DIR, rel), "wb") as out:
                         out.write(data)
             elif member.name.startswith("db/") and not force_system:
                 suffix = member.name.replace("db/db", "")
                 if suffix in ("_chat.db", "_agent.db"):
-                    with open(f"{DB_DIR}{suffix}", "wb") as out:
+                    os.makedirs(STAGED_DB_DIR, exist_ok=True)
+                    with open(os.path.join(STAGED_DB_DIR, f"db{suffix}"), "wb") as out:
                         out.write(data)
-    return kind
+                    has_db_staged = True
 
-# ==================== حماية الأوامر الخطيرة ====================
+    if force_system and os.path.exists(SELF_IMPROVED_FLAG):
+        try: os.unlink(SELF_IMPROVED_FLAG)
+        except Exception: pass
+    return kind, has_db_staged
+
+# ==================== حماية الأوامر والملفات الحساسة ====================
 DANGEROUS_PATTERNS = [
     (re.compile(r"(?:^|[;&|\s])rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f?|-[a-zA-Z]*f[a-zA-Z]*r?)?\s*(?:/\*?|/etc(?:/|\b)|/usr(?:/|\b)|/bin(?:/|\b)|/sbin(?:/|\b)|/lib(?:/|\b)|/boot(?:/|\b)|/sys(?:/|\b)|/proc(?:/|\b)|/root(?:/|\b)|/var(?:/|\b)|~(?:/|\s|$)|\$HOME(?:/|\s|$)|/data/data/com\.termux/files/usr(?:/|\b))", re.I), "حذف مسارات أساسية في النظام"),
     (re.compile(r"\bmkfs\b|\bdd\s+if=|\bfdisk\b|\bparted\b|\bwipefs\b", re.I), "تهيئة أو الكتابة المباشرة على الأقراص"),
     (re.compile(r"\bchmod\s+(?:-R\s+)?777\s+/|\bchown\s+-R\s+.*\s+/|\bshutdown\b|\breboot\b|\bpoweroff\b|\binit\s+0\b", re.I), "تغيير صلاحيات جذرية أو إيقاف النظام"),
-    (re.compile(r"(?:>|>>|\btee\b|\bmv\b|\bcp\b).*(?:/etc/|/boot/|/sys/|/root/|/usr/bin/|/usr/sbin/)", re.I), "الكتابة أو التعديل في مسارات نظام حساسة"),
-    (re.compile(r"(/etc/shadow|/etc/passwd|~/.ssh|\.ssh/id_|_chat\.db\b|_agent\.db\b|agent_state\.json)", re.I), "الوصول إلى ملفات نظام سرية أو قاعدة بيانات الوكيل"),
+    (re.compile(r"(?:>|>>|\btee\b|\bmv\b|\bcp\b).*(?:/etc/|/boot/|/sys/|/root/|/usr/bin/|/usr/sbin/|\.ssh/|\.bashrc|\.zshrc|\.profile)", re.I), "التعديل في مسارات نظام حساسة أو ملفات الإقلاع/SSH"),
+    (re.compile(r"(/etc/shadow|/etc/passwd|\.ssh/id_|_chat\.db\b|_agent\.db\b|agent_state\.json|agent_config\.json)", re.I), "الوصول إلى ملفات سرية أو مفاتيح/قاعدة بيانات الوكيل"),
+    (re.compile(r"(?:base64\s+-d|xxd\s+-r|eval\s+[\$\"'])\s*\|\s*(?:ba)?sh\b", re.I), "تنفيذ أوامر مشفرة أو غير شفافة في Shell"),
     (re.compile(r"\b(فرمتة|فرمت|تدمير|مسح|حذف)\b\s*(?:النظام|الجهاز|القرص|الهارد|كل شيء|جميع البيانات|قاعدة البيانات)", re.I), "طلب مسح أو تدمير النظام بالكامل"),
 ]
 
-RESTART_CMD_RE = re.compile(
-    r"(?:^|[;&|\s])(?:bash\s+|sh\s+|\./)?\S*\.sh\s+restart\b",
-    re.I
-)
+RESTART_CMD_RE = re.compile(r"(?:^|[;&|\s])(?:bash\s+|sh\s+|\./)?\S*\.sh\s+restart\b", re.I)
 
 def check_dangerous_intent(text):
     reasons = []
@@ -1639,17 +2002,106 @@ def check_dangerous_intent(text):
             reasons.append(desc)
     return list(dict.fromkeys(reasons))
 
-# ==================== نظام معلومات الجهاز وتنفيذ أوامر النظام ====================
+def is_protected_file_path(path):
+    ap = os.path.abspath(os.path.expanduser(path or ""))
+    protected = {
+        os.path.abspath(CONFIG_FILE),
+        os.path.abspath(STATE_FILE),
+        os.path.abspath(HIST_FILE),
+        os.path.abspath(SCRIPT_PATH),
+        os.path.abspath(__file__),
+    }
+    if ap in protected:
+        return True
+    home = os.path.expanduser("~")
+    for rel in (".bashrc", ".zshrc", ".profile", ".bash_profile"):
+        if ap == os.path.abspath(os.path.join(home, rel)):
+            return True
+    if "/.ssh/" in ap or ap.startswith("/etc/") or ap.startswith("/boot/") or ap.startswith("/usr/"):
+        return True
+    return False
+
+# ==================== نظام معلومات الجهاز وتنفيذ الأوامر والمهام الخلفية ====================
 DEVICE_INFO_INTENT_RE = re.compile(
     r"^(?:/sysinfo|اعطني معلومات جهازي|أعطني معلومات جهازي|معلومات جهازي|مواصفات جهازي|"
     r"معلومات النظام|حالة الجهاز|مواصفات الجهاز|sysinfo|device info|system info)$",
-    re.I
+    re.I,
 )
 
 DIRECT_EXEC_INTENT_RE = re.compile(
     r"^(?:نفذ الأمر|نفّذ الأمر|شغل الأمر|شغّل الأمر|run command|exec)\s*[:：]?\s*(.+)$",
-    re.I
+    re.I,
 )
+
+bg_jobs_lock = threading.Lock()
+bg_jobs = {}  # job_id -> {"id", "name", "cmd", "proc", "log_path", "start_ts"}
+
+def start_background_job(command, name="task", cwd=None):
+    cmd = (command or "").strip()
+    if not cmd:
+        return False, "الأمر فارغ."
+    dangers = check_dangerous_intent(cmd)
+    if dangers:
+        return False, f"BLOCKED_DANGEROUS:{'، '.join(dangers)}"
+    cur_cwd = cwd if (cwd and os.path.isdir(cwd)) else APP_HOME
+    jid = f"job_{int(time.time()) % 100000}_{random.randint(10, 99)}"
+    log_path = os.path.join(APP_HOME, f"{jid}.log")
+    lf = open(log_path, "wb")
+    proc = subprocess.Popen(
+        ["bash", "-lc", cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+        cwd=cur_cwd,
+        start_new_session=True,
+    )
+    with bg_jobs_lock:
+        bg_jobs[jid] = {"id": jid, "name": name or cmd[:30], "cmd": cmd, "proc": proc, "log_path": log_path, "start_ts": time.time(), "fh": lf}
+    return True, f"تم بدء المهمة الخلفية `{jid}` (PID: `{proc.pid}`)\nالسجل: `{log_path}`"
+
+def get_background_job_status(job_id=None):
+    with bg_jobs_lock:
+        items = list(bg_jobs.values())
+    if job_id:
+        items = [j for j in items if j["id"] == job_id]
+        if not items:
+            return f"لم يتم العثور على المهمة `{job_id}`."
+    if not items:
+        return "لا توجد مهام خلفية مسجلة حالياً."
+    lines = []
+    for j in items:
+        rc = j["proc"].poll()
+        st = "🟢 قيد التشغيل" if rc is None else (f"✅ انتهت (rc={rc})" if rc == 0 else f"⚠️ توقفت (rc={rc})")
+        dur = int(time.time() - j["start_ts"])
+        tail = ""
+        if os.path.isfile(j["log_path"]):
+            try:
+                with open(j["log_path"], "r", encoding="utf-8", errors="replace") as f:
+                    tail = f.read()[-1000:].strip()
+            except Exception:
+                pass
+        lines.append(f"• `{j['id']}` ({j['name']}) — {st} | {dur}ث\n  الأمر: `{j['cmd'][:60]}`")
+        if tail and job_id:
+            lines.append(f"--- آخر المخرجات ---\n{tail}")
+    return "\n".join(lines)
+
+def stop_background_job(job_id):
+    with bg_jobs_lock:
+        j = bg_jobs.get(job_id)
+    if not j:
+        return f"المهمة `{job_id}` غير موجودة."
+    proc = j["proc"]
+    if proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            time.sleep(0.4)
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            proc.kill()
+    try: j["fh"].close()
+    except Exception: pass
+    return f"🛑 تم إيقاف المهمة `{job_id}`."
 
 def collect_device_info():
     uname = platform.uname()
@@ -1663,8 +2115,7 @@ def collect_device_info():
                         break
         except Exception:
             pass
-    is_tmx = bool(os.environ.get("TERMUX_VERSION") or os.path.isdir("/data/data/com.termux/files/usr"))
-    if is_tmx:
+    if os.environ.get("TERMUX_VERSION") or os.path.isdir("/data/data/com.termux/files/usr"):
         os_pretty = f"Android (Termux {os.environ.get('TERMUX_VERSION', '')})".strip()
 
     cpu_model = uname.machine or "غير معروف"
@@ -1676,8 +2127,7 @@ def collect_device_info():
                     if line.lower().startswith(("model name", "hardware", "processor")):
                         val = line.split(":", 1)[1].strip()
                         if val and not val.isdigit():
-                            cpu_model = val
-                            break
+                            cpu_model = val; break
         except Exception:
             pass
 
@@ -1705,46 +2155,11 @@ def collect_device_info():
     except Exception:
         pass
 
-    uptime_str = "غير متاح"
-    if os.path.isfile("/proc/uptime"):
-        try:
-            with open("/proc/uptime", "r") as f:
-                secs = int(float(f.read().split()[0]))
-            days, rem = divmod(secs, 86400)
-            hrs, rem = divmod(rem, 3600)
-            mins, _ = divmod(rem, 60)
-            uptime_str = (f"{days} يوم، " if days else "") + f"{hrs} ساعة، {mins} دقيقة"
-        except Exception:
-            pass
-
-    bat_str = ""
-    if shutil.which("termux-battery-status"):
-        try:
-            p = subprocess.run(["termux-battery-status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
-            if p.returncode == 0:
-                bj = json.loads(p.stdout.decode("utf-8", errors="replace"))
-                bat_str = f"\n• 🔋 *البطارية:* {bj.get('percentage', '?')}% ({bj.get('status', '')})"
-        except Exception:
-            pass
-    elif os.path.isdir("/sys/class/power_supply"):
-        for bat in sorted(glob.glob("/sys/class/power_supply/BAT*/capacity")):
-            try:
-                with open(bat, "r") as f:
-                    cap = f.read().strip()
-                bat_str = f"\n• 🔋 *البطارية:* {cap}%"
-                break
-            except Exception:
-                pass
-
-    ip_local = "127.0.0.1"
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
-        s.connect(("8.8.8.8", 80))
-        ip_local = s.getsockname()[0]
-        s.close()
-    except Exception:
-        pass
+    dev_tools = []
+    for bin_name in ("git", "node", "npm", "docker", "go", "rustc", "gcc"):
+        if shutil.which(bin_name):
+            dev_tools.append(bin_name)
+    dev_str = ", ".join(dev_tools) if dev_tools else "Python فقط"
 
     spx_ver = "غير معروف"
     if shutil.which("simplex-chat"):
@@ -1755,14 +2170,12 @@ def collect_device_info():
             pass
 
     return (
-        f"💻 *معلومات جهازك والنظام:*\n\n"
-        f"• 🖥️ *النظام:* `{os_pretty}`\n"
-        f"• ⚙️ *المعمارية والنواة:* `{uname.machine}` | `{uname.release}`\n"
+        f"💻 *معلومات جهازك وبيئة العمل:*\n\n"
+        f"• 🖥️ *النظام:* `{os_pretty}` (`{uname.machine}`)\n"
         f"• 🧠 *المعالج:* `{cpu_model}` (`{cpu_cores}` أنوية)\n"
         f"• 💾 *الذاكرة (RAM):* {mem_str}\n"
         f"• 💿 *التخزين:* {disk_str}\n"
-        f"• ⏱️ *مدة التشغيل:* {uptime_str}{bat_str}\n"
-        f"• 🌐 *اسم المضيف / IP:* `{uname.node}` | `{ip_local}`\n"
+        f"• 🛠️ *أدوات التطوير المتوفرة:* `{dev_str}`\n"
         f"• 🐍 *Python:* `{platform.python_version()}` | *SimpleX:* `{spx_ver}`"
     )
 
@@ -1771,17 +2184,8 @@ def save_pending_restart_notify(target, msg_id, kind="restart", detail=""):
         return
     try:
         os.makedirs(APP_HOME, exist_ok=True)
-        payload = {
-            "target": [target[0], target[1]],
-            "msg_id": msg_id,
-            "kind": kind,
-            "detail": detail,
-            "ts": time.time(),
-        }
-        tmp = PENDING_RESTART_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, PENDING_RESTART_FILE)
+        payload = {"target": [target[0], target[1]], "msg_id": msg_id, "kind": kind, "detail": detail, "ts": time.time()}
+        atomic_write_json(PENDING_RESTART_FILE, payload, mode=0o600)
     except Exception:
         pass
 
@@ -1798,12 +2202,9 @@ def schedule_background_restart(cmd):
             start_new_session=True,
             close_fds=True,
         )
-    return (
-        "🔄 تمت جدولة إعادة تشغيل الوكيل في مهمة مستقبلية بالخلفية (بعد ثانيتين) "
-        "لضمان عدم انقطاع المحادثة وإتمام التشغيل بنجاح. سيعود الوكيل للعمل خلال لحظات!"
-    )
+    return "🔄 تمت جدولة إعادة تشغيل الوكيل بالخلفية لضمان استمرار المحادثة واستعادة الإعدادات بأمان."
 
-def execute_shell_with_cwd(command, timeout=30, cwd=None):
+def execute_shell_with_cwd(command, timeout=45, cwd=None):
     cmd = (command or "").strip()
     cur_cwd = cwd if (cwd and os.path.isdir(cwd)) else (APP_HOME if os.path.isdir(APP_HOME) else os.getcwd())
     if not cmd:
@@ -1819,13 +2220,7 @@ def execute_shell_with_cwd(command, timeout=30, cwd=None):
         with tempfile.NamedTemporaryFile(delete=False) as tf:
             cwd_tmp = tf.name
         wrapped_cmd = f"trap 'pwd > {shlex.quote(cwd_tmp)}' EXIT\n{cmd}"
-        proc = subprocess.run(
-            ["bash", "-lc", wrapped_cmd],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            cwd=cur_cwd,
-        )
+        proc = subprocess.run(["bash", "-lc", wrapped_cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, cwd=cur_cwd)
         new_cwd = cur_cwd
         if cwd_tmp and os.path.isfile(cwd_tmp):
             try:
@@ -1844,7 +2239,7 @@ def execute_shell_with_cwd(command, timeout=30, cwd=None):
             combined = f"(تم التنفيذ بنجاح بدون مخرجات، رمز الخروج: {proc.returncode})"
         return proc.returncode == 0, combined[:4500], new_cwd
     except subprocess.TimeoutExpired:
-        return False, f"انتهت مهلة تنفيذ الأمر ({timeout} ثانية).", cur_cwd
+        return False, f"انتهت مهلة الأمر ({timeout} ثانية). للمهام الطويلة استخدم أداة `start_bg_job`.", cur_cwd
     except Exception as e:
         return False, f"تعذر تنفيذ الأمر: {e}", cur_cwd
     finally:
@@ -1852,22 +2247,12 @@ def execute_shell_with_cwd(command, timeout=30, cwd=None):
             try: os.unlink(cwd_tmp)
             except Exception: pass
 
-def execute_shell_safe(command, timeout=30, cwd=None):
-    ok_r, out, _ = execute_shell_with_cwd(command, timeout=timeout, cwd=cwd)
-    return ok_r, out
-
-# ==================== محرك التطوير الذاتي الجراحي ====================
-IMPROVE_INTENT_RE = re.compile(
-    r"(^/improve\b|^/evolve\b|طور نفسك|طوّر نفسك|حسن نفسك|حسّن نفسك|عدل نفسك|عدّل نفسك|"
-    r"أضف ميزة|اضف ميزة|أضف لنفسك|اضف لنفسك|تطوير ذاتي|حدث كودك|حدّث كودك|improve yourself|upgrade yourself|add feature)",
-    re.I
-)
-
-def read_numbered_lines(path, start=1, end=200):
-    with open(path, "r", encoding="utf-8") as f:
+# ==================== أدوات البحث والقراءة والتعديل الجراحي ====================
+def read_numbered_lines(path, start=1, end=220):
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
-    s = max(1, start)
-    e = min(len(lines), end)
+    s = max(1, int(start))
+    e = min(len(lines), int(end))
     return "".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)), len(lines)
 
 def build_code_outline(path):
@@ -1879,25 +2264,117 @@ def build_code_outline(path):
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
                 outline.append(f"L{node.lineno}-{node.end_lineno}: {node.name}")
+                if isinstance(node, ast.ClassDef):
+                    for sub in node.body:
+                        if isinstance(sub, ast.FunctionDef):
+                            outline.append(f"  L{sub.lineno}-{sub.end_lineno}: {node.name}.{sub.name}")
     except Exception:
         pass
     return "\n".join(outline), len(src.splitlines())
 
+def get_ast_symbol_code(path, symbol_names):
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+    lines = src.splitlines()
+    blocks = []
+    try:
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in symbol_names:
+                s = max(1, node.lineno)
+                e = min(len(lines), node.end_lineno or s)
+                snippet = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1))
+                blocks.append(f"--- {node.name} (L{s}-{e}) ---\n{snippet[:4500]}")
+    except Exception:
+        pass
+    return "\n\n".join(blocks)
+
+def tool_list_dir(base_path, max_depth=2):
+    root = os.path.abspath(os.path.expanduser(base_path))
+    if not os.path.isdir(root):
+        return f"المجلد غير موجود: {base_path}"
+    ignore = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"}
+    lines = [f"📁 {root}"]
+    count = 0
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = sorted([d for d in dirs if d not in ignore])
+        rel = os.path.relpath(cur, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth > max_depth:
+            dirs[:] = []
+            continue
+        indent = "  " * depth
+        if rel != ".":
+            lines.append(f"{indent}📁 {os.path.basename(cur)}/")
+        for fn in sorted(files)[:35]:
+            lines.append(f"{indent}  📄 {fn}")
+            count += 1
+            if count >= 150:
+                lines.append("... (تم اختصار الباقي)")
+                return "\n".join(lines)
+    return "\n".join(lines)
+
+def tool_grep_search(pattern, base_path):
+    root = os.path.abspath(os.path.expanduser(base_path))
+    if not os.path.exists(root):
+        return f"المسار غير موجود: {base_path}"
+    try:
+        rx = re.compile(pattern, re.I)
+    except Exception:
+        rx = re.compile(re.escape(pattern), re.I)
+    ignore = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+    matches = []
+    files_to_scan = [root] if os.path.isfile(root) else []
+    if not files_to_scan:
+        for cur, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in ignore]
+            for fn in files:
+                files_to_scan.append(os.path.join(cur, fn))
+    for fp in files_to_scan:
+        try:
+            if os.path.getsize(fp) > 512 * 1024:
+                continue
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                for lno, line in enumerate(f, 1):
+                    if rx.search(line):
+                        rel = os.path.relpath(fp, root) if os.path.isdir(root) else os.path.basename(fp)
+                        matches.append(f"{rel}:{lno}: {line.strip()[:140]}")
+                        if len(matches) >= 50:
+                            return "\n".join(matches) + "\n... (50+ نتيجة)"
+        except Exception:
+            continue
+    return "\n".join(matches) if matches else "لم يتم العثور على تطابقات."
+
+def tool_web_search(query, max_results=5):
+    q = (query or "").strip()
+    if not q:
+        return "عبارة البحث فارغة."
+    url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(q)}"
+    status, body = http_request_raw(url, "GET", {"User-Agent": BROWSER_UA}, timeout=15)
+    if status >= 400:
+        return f"تعذر البحث (HTTP {status})."
+    results = []
+    for m in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>', body, re.I):
+        href = html_mod.unescape(m.group(1))
+        if "uddg=" in href:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            href = qs.get("uddg", [href])[0]
+        title = html_mod.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        results.append(f"• {title}\n  {href}")
+        if len(results) >= max_results:
+            break
+    return "\n".join(results) if results else "لم تُرجع نتائج بحث واضحة."
+
 def parse_patch_plan(raw_reply):
     txt = (raw_reply or "").strip()
-
     patches = []
-    for m in re.finditer(r"<PATCH(?:\s+summary=\"([^\"]*)\")?\s*>([\s\S]*?)</PATCH>", txt, re.I):
+    for m in re.finditer(r'<PATCH(?:\s+summary="([^"]*)")?\s*>([\s\S]*?)</PATCH>', txt, re.I):
         summary = (m.group(1) or "تعديل جراحي").strip()
         inner = m.group(2)
         sm = re.search(r"<SEARCH>\r?\n?([\s\S]*?)\r?\n?</SEARCH>", inner, re.I)
         rm = re.search(r"<REPLACE>\r?\n?([\s\S]*?)\r?\n?</REPLACE>", inner, re.I)
         if sm and rm:
-            patches.append({
-                "summary": summary,
-                "search": sm.group(1),
-                "replace": rm.group(1),
-            })
+            patches.append({"summary": summary, "search": sm.group(1), "replace": rm.group(1)})
     if patches or re.search(r"<EXPLANATION>", txt, re.I):
         em = re.search(r"<EXPLANATION>\s*([\s\S]*?)\s*</EXPLANATION>", txt, re.I)
         dm = re.search(r"<DANGEROUS>\s*(true|false)\s*</DANGEROUS>", txt, re.I)
@@ -1906,20 +2383,11 @@ def parse_patch_plan(raw_reply):
             "dangerous": (dm.group(1).lower() == "true") if dm else False,
             "patches": patches,
         }
-
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.M).strip()
     m_json = re.search(r"\{[\s\S]*\}", cleaned)
     if not m_json:
-        raise AIError("لم يُرجع الذكاء الاصطناعي خطة تعديل بالصيغة المطلوبة.", hint="جرّب إعادة الطلب أو التبديل إلى نموذج أقوى عبر `/add`.")
-    j_str = m_json.group(0)
-    try:
-        return json.loads(j_str, strict=False)
-    except Exception:
-        repaired = re.sub(r'(?<!\\)\r?\n', r'\\n', j_str)
-        try:
-            return json.loads(repaired, strict=False)
-        except Exception as e:
-            raise AIError(f"تعذر قراءة خطة التعديل: {e}", hint="أعد المحاولة بصياغة أبسط أو استخدم مزوداً أحدث.")
+        raise AIError("لم يُرجع الذكاء الاصطناعي خطة تعديل بالصيغة المطلوبة.")
+    return json.loads(m_json.group(0), strict=False)
 
 def apply_surgical_patches(file_path, patches):
     with open(file_path, "r", encoding="utf-8") as f:
@@ -1956,6 +2424,37 @@ def apply_surgical_patches(file_path, patches):
             raise RuntimeError(f"خطأ صياغة Bash: {chk.stderr.decode('utf-8', errors='replace')}")
     os.replace(tmp_path, file_path)
     return applied
+
+# ==================== تقسيم الرسائل الطويلة مع الحفاظ على كتل الكود ====================
+def smart_split_message(text, max_chars=MAX_MSG_CHARS):
+    if not text or len(text) <= max_chars:
+        return [text]
+    chunks = []
+    remaining = text
+    while len(remaining) > max_chars:
+        in_fence = False
+        fence_lang = ""
+        cut = remaining.rfind("\n", 0, max_chars - 30)
+        if cut < int(max_chars * 0.4):
+            cut = max_chars - 30
+        part = remaining[:cut]
+        remaining = remaining[cut:].lstrip("\n")
+        for line in part.splitlines():
+            s = line.strip()
+            if s.startswith("```"):
+                if not in_fence:
+                    in_fence = True
+                    fence_lang = s[3:].strip()
+                else:
+                    in_fence = False
+                    fence_lang = ""
+        if in_fence:
+            part = part + "\n```"
+            remaining = f"```{fence_lang}\n" + remaining
+        chunks.append(part)
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 # ==================== عميل WebSocket لـ SimpleX ====================
 class WS:
@@ -2030,12 +2529,9 @@ def is_image_name(name):
 
 def detect_media_kind(path):
     ext = os.path.splitext(path.lower())[1]
-    if ext in IMAGE_EXTS:
-        return "image"
-    if ext in VIDEO_EXTS:
-        return "video"
-    if ext in AUDIO_EXTS:
-        return "voice"
+    if ext in IMAGE_EXTS: return "image"
+    if ext in VIDEO_EXTS: return "video"
+    if ext in AUDIO_EXTS: return "voice"
     return "file"
 
 def resolve_file_path(rel_or_abs, cwd=None):
@@ -2078,1290 +2574,1191 @@ def welcome_text(cfg):
     bname = cfg.get("bot_name") or DEFAULT_BOT_NAME
     prov = cfg.get("active_provider")
     prov_str = f"✨ `{prov['name']}` (مع احتياطي Ai H)" if prov else "🔄 `Ai H (Gemma 4)` — جاهز فوراً!"
+    role_mode = cfg.get("role_mode", "auto")
     return (
-        f"🎉 *أهلاً بك يا صديقي في {bname}!*\n"
+        f"🎉 *أهلاً بك في {bname}!*\n"
         "تم تأمين الاتصال وحذف رابط الدعوة فوراً لضمان خصوصيتك 99.9% 🔒\n\n"
-        f"🤖 *المحرك النشط:* {prov_str}\n\n"
-        "*ما الذي يمكنني فعله لك؟*\n"
-        "• 💬 دردشة ذكية وسريعة مع خطوات تقدم حية ⏳.\n"
-        "• 📁 *إرسال واستلام كافة الملفات والوسائط والمستندات* (صور، فيديو، صوت، PDF، كود، أرشيف ZIP) للعمل على المشاريع الكبيرة.\n"
-        "• 💻 تنفيذ أوامر النظام وفحص الجهاز مباشرة (جرّب: `اعطني معلومات جهازي`).\n"
-        "• 🧩 *تطوير نفسي من الدردشة!* اطلب مني مثلاً: «طور نفسك بإضافة ميزة كذا» وسأعدل المطلوب جراحياً بأمان.\n"
-        "• 🛡️ حماية ذكية تطلب تأكيدك الواعي قبل أي أمر خطير.\n\n"
+        f"🤖 *المحرك النشط:* {prov_str} | 🎭 *وضع الدور:* `{role_mode}`\n\n"
+        "*ما الجديد والمثالي في وكيلك؟*\n"
+        "• 🧠 *تكيّف تلقائي حسب تخصصك:* يميّز بين المبرمج (صلاحيات تطوير واختبار ومهام خلفية عليا)، المصمم، والمسوق.\n"
+        "• 🛠️ *أدوات برمجية متقدمة:* تعديل جراحي (`edit_file`)، بحث بالمشروع (`grep_search`)، بحث ويب، ومهام خلفية.\n"
+        "• 🧩 *قابل للتطوير والتخصيص:* اطلب `/improve` أو أضف مهارات مخصصة عبر `/skills` — وتدوم تعديلاتك حتى بعد إعادة التشغيل!\n\n"
         "*الأوامر السريعة (تعمل دائماً حتى بدون AI):*\n"
-        "• `/send <مسار> [| وصف]` — إرسال ملف أو وسائط مباشرة إلى الدردشة\n"
-        "• `/files` — عرض أحدث الملفات المستلمة ومجلد المشاريع\n"
-        "• `/sysinfo` — عرض معلومات الجهاز والنظام فوراً\n"
-        "• `/exec <الأمر>` — تنفيذ أمر نظام مباشرة على جهازك\n"
-        "• `/add` — إضافة API أو لصق كود `curl` (OpenAI / Anthropic / Gemini / Custom)\n"
-        "• `/providers` — عرض أو تبديل المزودات المحفوظة\n"
-        "• `/rename` — تغيير اسم الوكيل (أو الاسم والوصف) داخل SimpleX\n"
-        "• `/rebio` — تغيير وصف (Bio) الوكيل داخل SimpleX Chat\n"
-        "• `/rephoto` — إعادة تعيين/تغيير صورة الوكيل داخل SimpleX Chat\n"
-        "• `/backup` — أخذ نسخة احتياطية فورية (تحذف النسخ السابقة وتبقي نسخة النظام)\n"
-        "• `/restore` — استعادة آخر نسخة لك (أو نسخة النظام)\n"
-        "• `/restoresys` — استعادة نسخة النظام الأصلية فوراً\n"
-        "• `/mood` — تغيير أسلوب وطابع المحادثة (مرح / محترف / تقني)\n"
-        "• `/mymodel` — عرض النموذج والبوابة المستخدمة حالياً\n"
-        "• `/model <الاسم>` — التبديل السريع بين النماذج المضافة\n"
-        "• `/models` — عرض قائمة نماذجك المضافة والنماذج الحية\n"
-        "• `/update` — تحديث الوكيل تلقائياً من GitHub وإعادة التشغيل بالخلفية\n"
-        "• `/status` — فحص الحالة والمزودات\n"
-        "• `/new` — مسح ذاكرة المحادثة والبدء من جديد\n"
-        "• `/help` — عرض هذه التعليمات\n\n"
-        "أرسل سؤالك أو ملفات مشروعك الآن! 🚀"
+        "• `/role [auto|dev|designer|marketer|general]` — تحديد التخصص والصلاحيات\n"
+        "• `/skills` — إدارة المهارات المخصصة الخفيفة\n"
+        "• `/remember <معلومة>` — حفظ حقيقة دائمة في ذاكرة الوكيل\n"
+        "• `/jobs` — عرض/إدارة المهام الخلفية\n"
+        "• `/usage` — إحصائيات الاستهلاك وزمن الاستجابة\n"
+        "• `/add` `/providers` `/model` `/models` — إدارة نماذج AI\n"
+        "• `/send` `/files` `/sysinfo` `/exec` — ملفات وأوامر النظام\n"
+        "• `/backup` `/restore` `/restoresys` `/update` `/new` `/help`\n\n"
+        "أرسل فكرة مشروعك أو ملفاتك الآن! 🚀"
     )
 
-# ==================== الحلقة الرئيسية للوكيل ====================
-def main():
-    os.makedirs(PROJECTS_DIR, exist_ok=True)
-    os.makedirs(FILES_DIR, exist_ok=True)
-    ensure_system_backup()
-    ws_lock = threading.Lock()
-    ws_ref = [connect_ws()]
-    if not ws_ref[0]:
-        log("فشل الاتصال بـ WebSocket الخاص بـ simplex-chat")
-        return
+# ==================== الحالة المشتركة والاتصال بـ SimpleX ====================
+ws_lock = threading.Lock()
+ws_ref = [None]
+corr_lock = threading.Lock()
+corr_counter = [0]
+pending_corrs = {}
+state_lock = threading.Lock()
+seen_items = collections.deque(maxlen=2000)
+seen_set = set()
+pending_files = {}
+receive_requested = set()
+welcomed_contacts = set()
+interactive_state = {}
+pending_confirmations = {}
+chat_cwds = {}
+chat_summaries = {}
+chat_histories = {}
+update_mode = {"needs_mentions": None}
+executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+uid_holder = {"uid": None}
 
-    corr_lock = threading.Lock()
-    corr_counter = [0]
-    pending_corrs = {}
-
-    state_lock = threading.Lock()
-    seen_items = collections.deque(maxlen=2000)
-    seen_set = set()
-    pending_files = {}
-    receive_requested = set()
-    welcomed_contacts = set()
-
-    interactive_state = {}
-    pending_confirmations = {}
-    chat_cwds = {}
-    chat_summaries = {}
-
-    history_lock = threading.Lock()
-    chat_histories = {}
+def load_histories():
     if os.path.isfile(HIST_FILE):
         try:
             with open(HIST_FILE, "r", encoding="utf-8") as f:
                 raw_h = json.load(f)
-            for k_str, msgs in (raw_h or {}).items():
+            if isinstance(raw_h, dict) and "histories" in raw_h:
+                h_map = raw_h.get("histories") or {}
+                s_map = raw_h.get("summaries") or {}
+            else:
+                h_map = raw_h or {}
+                s_map = {}
+            for k_str, msgs in h_map.items():
                 if ":" in k_str:
                     kind, tid_s = k_str.split(":", 1)
                     tid = int(tid_s) if tid_s.lstrip("-").isdigit() else tid_s
                     chat_histories[(kind, tid)] = msgs
+            for k_str, summ in s_map.items():
+                if ":" in k_str:
+                    kind, tid_s = k_str.split(":", 1)
+                    tid = int(tid_s) if tid_s.lstrip("-").isdigit() else tid_s
+                    chat_summaries[(kind, tid)] = summ
         except Exception:
             pass
 
-    def save_histories():
+def save_histories():
+    try:
+        with history_lock:
+            ser_h = {f"{k[0]}:{k[1]}": list(v) for k, v in chat_histories.items()}
+            ser_s = {f"{k[0]}:{k[1]}": str(v) for k, v in chat_summaries.items() if v}
+            atomic_write_json(HIST_FILE, {"histories": ser_h, "summaries": ser_s}, mode=0o600)
+    except Exception:
+        pass
+
+def mark_seen(item_id):
+    if item_id is None:
+        return True
+    with state_lock:
+        if item_id in seen_set:
+            return False
+        if len(seen_items) == seen_items.maxlen:
+            old = seen_items.popleft()
+            seen_set.discard(old)
+        seen_items.append(item_id)
+        seen_set.add(item_id)
+        return True
+
+def send_cmd(c, timeout=20):
+    with corr_lock:
+        corr_counter[0] += 1
+        cid = str(corr_counter[0])
+        q = queue.Queue(maxsize=1)
+        pending_corrs[cid] = q
+    try:
+        with ws_lock:
+            ws = ws_ref[0]
+        if not ws:
+            return {"type": "disconnected"}
+        ws.send({"corrId": cid, "cmd": c})
         try:
-            with history_lock:
-                ser = {f"{k[0]}:{k[1]}": v for k, v in chat_histories.items()}
-            with open(HIST_FILE, "w", encoding="utf-8") as f:
-                json.dump(ser, f, ensure_ascii=False)
-        except Exception:
-            pass
-
-    def handle_sigterm(signum, frame):
-        save_histories()
-        os._exit(0)
-
-    signal.signal(signal.SIGTERM, handle_sigterm)
-    signal.signal(signal.SIGINT, handle_sigterm)
-
-    update_mode = {"needs_mentions": None}
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
-    uid_holder = {"uid": None}
-
-    def mark_seen(item_id):
-        if item_id is None:
-            return True
-        with state_lock:
-            if item_id in seen_set:
-                return False
-            if len(seen_items) == seen_items.maxlen:
-                old = seen_items.popleft()
-                seen_set.discard(old)
-            seen_items.append(item_id)
-            seen_set.add(item_id)
-            return True
-
-    def send_cmd(c, timeout=20):
+            return q.get(timeout=timeout)
+        except queue.Empty:
+            return {"type": "timeout"}
+    finally:
         with corr_lock:
-            corr_counter[0] += 1
-            cid = str(corr_counter[0])
-            q = queue.Queue(maxsize=1)
-            pending_corrs[cid] = q
-        try:
-            with ws_lock:
-                ws = ws_ref[0]
-            if not ws:
-                return {"type": "disconnected"}
-            ws.send({"corrId": cid, "cmd": c})
-            try:
-                return q.get(timeout=timeout)
-            except queue.Empty:
-                return {"type": "timeout"}
-        finally:
-            with corr_lock:
-                pending_corrs.pop(cid, None)
+            pending_corrs.pop(cid, None)
 
-    def send_cmd_bg(c):
-        executor.submit(send_cmd, c, 15)
+def send_cmd_bg(c):
+    executor.submit(send_cmd, c, 15)
 
-    def send_text_msg(target, text, live=False):
-        if not target or not text:
-            return None
-        prefix = chat_prefix(target)
-        flag = " live=on" if live else ""
-        p = json.dumps([{"msgContent": {"type": "text", "text": text}}], ensure_ascii=False)
-        res = send_cmd(f"/_send {prefix}{flag} json {p}", timeout=20)
-        if res.get("type") == "chatCmdError" and live:
-            res = send_cmd(f"/_send {prefix} json {p}", timeout=20)
-        if res.get("type") == "chatCmdError":
-            return None
-        items = res.get("chatItems") or []
-        if items:
-            ci = items[0].get("chatItem") or items[0]
-            return (ci.get("meta") or {}).get("itemId")
+def send_text_msg(target, text, live=False):
+    if not target or not text:
         return None
+    prefix = chat_prefix(target)
+    flag = " live=on" if live else ""
+    p = json.dumps([{"msgContent": {"type": "text", "text": text}}], ensure_ascii=False)
+    res = send_cmd(f"/_send {prefix}{flag} json {p}", timeout=20)
+    if res.get("type") == "chatCmdError" and live:
+        res = send_cmd(f"/_send {prefix} json {p}", timeout=20)
+    if res.get("type") == "chatCmdError":
+        return None
+    items = res.get("chatItems") or []
+    if items:
+        ci = items[0].get("chatItem") or items[0]
+        return (ci.get("meta") or {}).get("itemId")
+    return None
 
-    def send_long_reply(target, text):
-        chunks = [text[i:i + MAX_MSG_CHARS] for i in range(0, len(text), MAX_MSG_CHARS)] or [text]
-        last_id = None
-        for ch in chunks:
-            last_id = send_text_msg(target, ch, live=False)
-        return last_id
+def send_long_reply(target, text):
+    chunks = smart_split_message(text, MAX_MSG_CHARS)
+    last_id = None
+    for ch in chunks:
+        last_id = send_text_msg(target, ch, live=False)
+    return last_id
 
-    def send_file_msg(target, file_path, caption="", media_type=None):
-        if not target:
-            return False, "وجهة المحادثة غير صالحة."
-        abs_path = resolve_file_path(file_path)
-        if not abs_path:
-            return False, f"الملف غير موجود أو فارغ: {file_path}"
+def send_file_msg(target, file_path, caption="", media_type=None):
+    if not target:
+        return False, "وجهة المحادثة غير صالحة."
+    abs_path = resolve_file_path(file_path, cwd=get_target_cwd(target))
+    if not abs_path:
+        return False, f"الملف غير موجود أو فارغ: {file_path}"
 
-        prefix = chat_prefix(target)
-        kind = media_type or detect_media_kind(abs_path)
+    prefix = chat_prefix(target)
+    kind = media_type or detect_media_kind(abs_path)
 
-        def build_payload(use_path, k):
-            mc = {"type": k, "text": caption or ""}
-            if k == "image":
-                try:
-                    with open(use_path, "rb") as f:
-                        raw = f.read()
-                    mc["image"] = prepare_image_data_url(raw_bytes=raw, filename=use_path, max_bytes=AVATAR_MAX_BYTES)
-                except Exception:
-                    mc["type"] = "file"
-            return json.dumps([{"filePath": use_path, "msgContent": mc}], ensure_ascii=False)
+    def build_payload(use_path, k):
+        mc = {"type": k, "text": caption or ""}
+        if k == "image":
+            try:
+                with open(use_path, "rb") as f: raw = f.read()
+                mc["image"] = prepare_image_data_url(raw_bytes=raw, filename=use_path, max_bytes=AVATAR_MAX_BYTES)
+            except Exception:
+                mc["type"] = "file"
+        return json.dumps([{"filePath": use_path, "msgContent": mc}], ensure_ascii=False)
 
-        res = send_cmd(f"/_send {prefix} json {build_payload(abs_path, kind)}", timeout=45)
-        if res.get("type") != "chatCmdError":
+    res = send_cmd(f"/_send {prefix} json {build_payload(abs_path, kind)}", timeout=45)
+    if res.get("type") != "chatCmdError":
+        return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
+    if kind != "file":
+        res2 = send_cmd(f"/_send {prefix} json {build_payload(abs_path, 'file')}", timeout=45)
+        if res2.get("type") != "chatCmdError":
             return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
 
-        if kind != "file":
-            res2 = send_cmd(f"/_send {prefix} json {build_payload(abs_path, 'file')}", timeout=45)
-            if res2.get("type") != "chatCmdError":
+    staged_path = os.path.join(FILES_DIR, f"out_{int(time.time())}_{os.path.basename(abs_path)}")
+    try:
+        if os.path.dirname(abs_path) != os.path.abspath(FILES_DIR):
+            shutil.copy2(abs_path, staged_path)
+            res3 = send_cmd(f"/_send {prefix} json {build_payload(staged_path, 'file')}", timeout=45)
+            if res3.get("type") != "chatCmdError":
                 return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
+    except Exception:
+        pass
 
-        staged_path = os.path.join(FILES_DIR, f"out_{int(time.time())}_{os.path.basename(abs_path)}")
-        try:
-            if os.path.dirname(abs_path) != os.path.abspath(FILES_DIR):
-                shutil.copy2(abs_path, staged_path)
-                res3 = send_cmd(f"/_send {prefix} json {build_payload(staged_path, 'file')}", timeout=45)
-                if res3.get("type") != "chatCmdError":
-                    return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
-        except Exception:
-            pass
+    res4 = send_cmd(f"/f {prefix} {abs_path}", timeout=45)
+    if res4.get("type") not in ("chatCmdError", "timeout", "disconnected"):
+        if caption: send_text_msg(target, caption, live=False)
+        return True, f"تم إرسال `{os.path.basename(abs_path)}` بنجاح."
+    return False, f"تعذر إرسال الملف عبر SimpleX: {res}"
 
-        res4 = send_cmd(f"/f {prefix} {abs_path}", timeout=45)
-        if res4.get("type") not in ("chatCmdError", "timeout", "disconnected"):
-            if caption:
-                send_text_msg(target, caption, live=False)
-            return True, f"تم إرسال `{os.path.basename(abs_path)}` بنجاح."
-
-        return False, f"تعذر إرسال الملف عبر SimpleX: {res}"
-
-    def get_target_cwd(target):
-        c = chat_cwds.get(target)
-        if c and os.path.isdir(c):
-            return c
-        return APP_HOME if os.path.isdir(APP_HOME) else os.getcwd()
-
-    def execute_agent_tool(tool_name, args, target=None):
-        name = (tool_name or "").strip().lower()
-        args = args if isinstance(args, dict) else {}
-        cur_cwd = get_target_cwd(target)
-        if name == "system_info":
-            return collect_device_info(), False
-        if name == "run_shell":
-            cmd = str(args.get("command") or "").strip()
-            ok_run, out, new_cwd = execute_shell_with_cwd(cmd, timeout=30, cwd=cur_cwd)
-            if new_cwd and target is not None:
-                chat_cwds[target] = new_cwd
-            if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
-                return out, True
-            if new_cwd != cur_cwd:
-                out = f"{out}\n[المسار الحالي: {new_cwd}]"
-            return out, False
-        if name == "read_file":
-            raw_p = str(args.get("path") or "").strip()
-            path = resolve_file_path(raw_p, cwd=cur_cwd) or (os.path.join(cur_cwd, os.path.expanduser(raw_p)) if not os.path.isabs(os.path.expanduser(raw_p)) else os.path.expanduser(raw_p))
-            if not path or not os.path.isfile(path):
-                return f"الملف غير موجود: {raw_p}", False
-            if check_dangerous_intent(path):
-                return f"BLOCKED_DANGEROUS:الوصول إلى ملف حساس ({path})", True
-            s = int(args.get("start_line") or 1)
-            e = int(args.get("end_line") or 200)
-            txt, tot = read_numbered_lines(path, s, e)
-            return f"({tot} سطر إجمالي)\n{txt[:4500]}", False
-        if name == "write_file":
-            raw_p = str(args.get("path") or "").strip()
-            path = os.path.expanduser(raw_p)
-            if path and not os.path.isabs(path):
-                path = os.path.join(cur_cwd, path)
-            content = str(args.get("content") or "")
-            if not path:
-                return "المسار غير محدد.", False
-            if check_dangerous_intent(f"tee {path}") or os.path.abspath(path) in (os.path.abspath(STATE_FILE), os.path.abspath(__file__)):
-                return f"BLOCKED_DANGEROUS:كتابة في ملف حساس ({path})", True
-            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
-            return f"تمت كتابة {len(content)} حرف في {path} بنجاح.", False
-        if name == "send_file":
-            if not target:
-                return "لا توجد وجهة محادثة نشطة لإرسال الملف.", False
-            raw_p = str(args.get("path") or "").strip()
-            caption = str(args.get("caption") or "").strip()
-            resolved_s = resolve_file_path(raw_p, cwd=cur_cwd) or raw_p
-            ok_s, msg_s = send_file_msg(target, resolved_s, caption=caption)
-            return msg_s, False
-        if name == "web_fetch":
-            url = str(args.get("url") or "").strip()
-            if not url.startswith(("http://", "https://")):
-                return "الرابط غير صالح.", False
-            status, body = http_request_raw(url, "GET", {"User-Agent": BROWSER_UA}, timeout=20)
-            clean = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", body, flags=re.I)
-            clean = re.sub(r"<[^>]+>", " ", clean)
-            clean = html_mod.unescape(re.sub(r"\s+", " ", clean)).strip()
-            return f"HTTP {status}:\n{clean[:4000]}", False
-        return f"أداة غير معروفة: {tool_name}", False
-
-    def update_text_msg(target, item_id, text, live=True):
-        if not target or item_id is None:
-            return False
-        prefix = chat_prefix(target)
-        flag = " live=on" if live else ""
-        def _try(with_mentions):
-            upd = {"msgContent": {"type": "text", "text": text}}
-            if with_mentions:
-                upd["mentions"] = {}
-            return send_cmd(f"/_update item {prefix} {item_id}{flag} json {json.dumps(upd, ensure_ascii=False)}", timeout=15)
-        pref = update_mode["needs_mentions"]
-        if pref is None:
-            res = _try(False)
-            if res.get("type") == "chatCmdError":
-                res2 = _try(True)
-                if res2.get("type") != "chatCmdError":
-                    update_mode["needs_mentions"] = True
-                    return True
-                return False
-            update_mode["needs_mentions"] = False
-            return True
-        else:
-            res = _try(pref)
-            return res.get("type") != "chatCmdError"
-
-    def react_msg(target, item_id, emoji, add=True):
-        if not target or item_id is None:
-            return
-        prefix = chat_prefix(target)
-        state = "on" if add else "off"
-        payload = json.dumps({"type": "emoji", "emoji": emoji}, ensure_ascii=False)
-        send_cmd_bg(f"/_reaction {prefix} {item_id} {state} {payload}")
-
-    def update_simplex_profile(display_name=None, bio=None, avatar_data_url=None):
-        uid = uid_holder.get("uid")
-        if uid is None:
-            u = send_cmd("/user")
-            if u.get("type") == "activeUser":
-                uid = u["user"]["userId"]
-                uid_holder["uid"] = uid
-            else:
-                return False, "تعذر قراءة حساب المستخدم النشط"
-        u = send_cmd("/user")
-        prof = dict((u.get("user") or {}).get("profile") or {})
-        if display_name is not None:
-            prof["displayName"] = display_name
-        if bio is not None:
-            prof["fullName"] = bio
-        if avatar_data_url is not None:
-            prof["image"] = avatar_data_url
-        res = send_cmd(f"/_profile {uid} {json.dumps(prof, ensure_ascii=False)}", timeout=20)
+def update_text_msg(target, item_id, text, live=True):
+    if not target or item_id is None:
+        return False
+    prefix = chat_prefix(target)
+    flag = " live=on" if live else ""
+    def _try(with_mentions):
+        upd = {"msgContent": {"type": "text", "text": text}}
+        if with_mentions: upd["mentions"] = {}
+        return send_cmd(f"/_update item {prefix} {item_id}{flag} json {json.dumps(upd, ensure_ascii=False)}", timeout=15)
+    pref = update_mode["needs_mentions"]
+    if pref is None:
+        res = _try(False)
         if res.get("type") == "chatCmdError":
-            return False, str(res)
-        return True, "ok"
+            res2 = _try(True)
+            if res2.get("type") != "chatCmdError":
+                update_mode["needs_mentions"] = True
+                return True
+            return False
+        update_mode["needs_mentions"] = False
+        return True
+    res = _try(pref)
+    return res.get("type") != "chatCmdError"
 
-    def delete_simplex_address_now():
-        uid = uid_holder.get("uid")
-        if uid is not None:
-            send_cmd(f"/_delete_address {uid}", timeout=10)
-            st = load_agent_state()
-            st["address_deleted"] = True
-            save_agent_state(st)
-            log("🔒 تم حذف رابط الدعوة من الخادم فور الاتصال الأول.")
+def react_msg(target, item_id, emoji, add=True):
+    if not target or item_id is None:
+        return
+    prefix = chat_prefix(target)
+    state = "on" if add else "off"
+    payload = json.dumps({"type": "emoji", "emoji": emoji}, ensure_ascii=False)
+    send_cmd_bg(f"/_reaction {prefix} {item_id} {state} {payload}")
 
-    # ==================== فقاعة التقدم الحية بالساعة الرملية ⏳ ====================
-    class LiveBubble:
-        def __init__(self, target, header="⏳ *جارٍ العمل على المهمة...*"):
-            self.target = target
-            self.header = header
-            self.msg_id = None
-            self.lock = threading.Lock()
-            self.last_text = ""
-            self.last_ts = 0.0
-            self.can_update = True
-            self.steps = []
-            self.streaming_started = False
+def update_simplex_profile(display_name=None, bio=None, avatar_data_url=None):
+    uid = uid_holder.get("uid")
+    if uid is None:
+        u = send_cmd("/user")
+        if u.get("type") == "activeUser":
+            uid = u["user"]["userId"]
+            uid_holder["uid"] = uid
+        else:
+            return False, "تعذر قراءة حساب المستخدم النشط"
+    u = send_cmd("/user")
+    prof = dict((u.get("user") or {}).get("profile") or {})
+    if display_name is not None: prof["displayName"] = display_name
+    if bio is not None: prof["fullName"] = bio
+    if avatar_data_url is not None: prof["image"] = avatar_data_url
+    res = send_cmd(f"/_profile {uid} {json.dumps(prof, ensure_ascii=False)}", timeout=20)
+    if res.get("type") == "chatCmdError":
+        return False, str(res)
+    return True, "ok"
 
-        def _render_steps(self):
-            if not self.steps:
-                return self.header
-            lines = [self.header, ""]
-            for idx, (icon, label) in enumerate(self.steps, 1):
-                lines.append(f"{icon} {idx}. {label}")
-            return "\n".join(lines)
+def delete_simplex_address_now():
+    uid = uid_holder.get("uid")
+    if uid is not None:
+        send_cmd(f"/_delete_address {uid}", timeout=10)
+        st = load_agent_state()
+        st["address_deleted"] = True
+        save_agent_state(st)
+        log("🔒 تم حذف رابط الدعوة من الخادم فور الاتصال الأول.")
 
-        def start(self, initial_step=None):
-            with self.lock:
-                if initial_step:
-                    self.steps = [["⏳", initial_step]]
-                text = self._render_steps()
-                self.msg_id = send_text_msg(self.target, text, live=True)
-                self.last_text = text
-                self.last_ts = time.time()
-                self.can_update = self.msg_id is not None
+def get_target_cwd(target):
+    c = chat_cwds.get(target)
+    if c and os.path.isdir(c):
+        return c
+    return APP_HOME if os.path.isdir(APP_HOME) else os.getcwd()
 
-        def push_step(self, label, mark_prev_done=True):
-            with self.lock:
-                if mark_prev_done and self.steps and self.steps[-1][0] == "⏳":
-                    self.steps[-1][0] = "✅"
-                self.steps.append(["⏳", label])
-                text = self._render_steps()
-                self._flush_locked(text, force=True)
+# ==================== تنفيذ الأدوات (منفصلة في المستوى الأعلى للوضوح والتطوير الذاتي) ====================
+def execute_agent_tool(tool_name, args, target=None, role="general"):
+    name = (tool_name or "").strip().lower()
+    args = args if isinstance(args, dict) else {}
+    cur_cwd = get_target_cwd(target)
+    role_prof = ROLE_PROFILES.get(role, ROLE_PROFILES["general"])
 
-        def mark_last_done(self, suffix=""):
-            with self.lock:
-                if self.steps and self.steps[-1][0] == "⏳":
-                    self.steps[-1][0] = "✅"
-                    if suffix:
-                        self.steps[-1][1] = f"{self.steps[-1][1]} ({suffix})"
-                text = self._render_steps()
-                self._flush_locked(text, force=True)
+    if name not in role_prof["tools"]:
+        return f"الأداة `{name}` غير مفعلة في وضع `{role}` الحالي. (يمكنك تفعيل وضع المطور `/role dev`).", False
 
-        def set_status(self, text, force=False):
-            with self.lock:
-                if self.steps:
-                    if self.steps[-1][0] == "⏳":
-                        self.steps[-1][1] = text
-                    else:
-                        self.steps.append(["⏳", text])
-                    rendered = self._render_steps()
-                else:
-                    rendered = text
-                self._flush_locked(rendered, force=force)
+    if name == "system_info":
+        return collect_device_info(), False
 
-        def _flush_locked(self, text, force=False):
-            if not self.can_update or self.msg_id is None or text == self.last_text:
+    if name == "list_dir":
+        p = str(args.get("path") or cur_cwd).strip()
+        if not os.path.isabs(os.path.expanduser(p)):
+            p = os.path.join(cur_cwd, p)
+        return tool_list_dir(p, max_depth=int(args.get("max_depth") or 2)), False
+
+    if name == "grep_search":
+        pat = str(args.get("pattern") or "").strip()
+        p = str(args.get("path") or cur_cwd).strip()
+        if not os.path.isabs(os.path.expanduser(p)):
+            p = os.path.join(cur_cwd, p)
+        if not pat:
+            return "يجب تحديد عبارة البحث `pattern`.", False
+        return tool_grep_search(pat, p), False
+
+    if name == "read_file":
+        raw_p = str(args.get("path") or "").strip()
+        path = resolve_file_path(raw_p, cwd=cur_cwd) or (os.path.join(cur_cwd, os.path.expanduser(raw_p)) if not os.path.isabs(os.path.expanduser(raw_p)) else os.path.expanduser(raw_p))
+        if not path or not os.path.isfile(path):
+            return f"الملف غير موجود: {raw_p}", False
+        if is_protected_file_path(path) or check_dangerous_intent(path):
+            return f"BLOCKED_DANGEROUS:الوصول إلى ملف حساس ({path})", True
+        s = int(args.get("start_line") or 1)
+        e = int(args.get("end_line") or 220)
+        txt, tot = read_numbered_lines(path, s, e)
+        return f"({tot} سطر إجمالي)\n{txt[:4500]}", False
+
+    if name == "edit_file":
+        raw_p = str(args.get("path") or "").strip()
+        path = resolve_file_path(raw_p, cwd=cur_cwd) or (os.path.join(cur_cwd, os.path.expanduser(raw_p)) if not os.path.isabs(os.path.expanduser(raw_p)) else os.path.expanduser(raw_p))
+        if not path or not os.path.isfile(path):
+            return f"الملف غير موجود: {raw_p}", False
+        if is_protected_file_path(path):
+            return f"BLOCKED_DANGEROUS:تعديل ملف محمي ({path})", True
+        search_txt = args.get("search")
+        replace_txt = args.get("replace")
+        if not search_txt or replace_txt is None:
+            return "يجب توفير `search` و `replace`.", False
+        try:
+            applied = apply_surgical_patches(path, [{"summary": "edit_file", "search": str(search_txt), "replace": str(replace_txt)}])
+            return f"✅ تم تعديل `{os.path.basename(path)}` جراحياً بنجاح ({len(applied)} تعديل).", False
+        except Exception as e:
+            return f"⚠️ فشل التعديل الجراحي: {e}", False
+
+    if name == "write_file":
+        raw_p = str(args.get("path") or "").strip()
+        path = os.path.expanduser(raw_p)
+        if path and not os.path.isabs(path):
+            path = os.path.join(cur_cwd, path)
+        content = str(args.get("content") or "")
+        if not path:
+            return "المسار غير محدد.", False
+        if is_protected_file_path(path):
+            return f"BLOCKED_DANGEROUS:كتابة في ملف حساس محمي ({path})", True
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return f"✅ تمت كتابة {len(content)} حرف في {path} بنجاح.", False
+
+    if name == "run_shell":
+        cmd = str(args.get("command") or "").strip()
+        ok_run, out, new_cwd = execute_shell_with_cwd(cmd, timeout=role_prof["shell_timeout"], cwd=cur_cwd)
+        if new_cwd and target is not None:
+            chat_cwds[target] = new_cwd
+        if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
+            return out, True
+        if new_cwd != cur_cwd:
+            out = f"{out}\n[المسار الحالي: {new_cwd}]"
+        return out, False
+
+    if name == "start_bg_job":
+        if not role_prof["allow_bg_jobs"]:
+            return "المهام الخلفية متاحة في وضع المطور (`/role dev`).", False
+        cmd = str(args.get("command") or "").strip()
+        jname = str(args.get("name") or "bg_task").strip()
+        ok_j, msg_j = start_background_job(cmd, name=jname, cwd=cur_cwd)
+        if not ok_j and msg_j.startswith("BLOCKED_DANGEROUS:"):
+            return msg_j, True
+        return msg_j, False
+
+    if name == "job_status":
+        return get_background_job_status(args.get("job_id")), False
+
+    if name == "stop_job":
+        return stop_background_job(str(args.get("job_id") or "").strip()), False
+
+    if name == "web_search":
+        return tool_web_search(str(args.get("query") or ""), max_results=int(args.get("max_results") or 5)), False
+
+    if name == "web_fetch":
+        url = str(args.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            return "الرابط غير صالح.", False
+        status, body = http_request_raw(url, "GET", {"User-Agent": BROWSER_UA}, timeout=20)
+        clean = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", body, flags=re.I)
+        clean = re.sub(r"<[^>]+>", " ", clean)
+        clean = html_mod.unescape(re.sub(r"\s+", " ", clean)).strip()
+        return f"HTTP {status}:\n{clean[:4000]}", False
+
+    if name == "send_file":
+        if not target:
+            return "لا توجد وجهة محادثة نشطة لإرسال الملف.", False
+        raw_p = str(args.get("path") or "").strip()
+        caption = str(args.get("caption") or "").strip()
+        resolved_s = resolve_file_path(raw_p, cwd=cur_cwd) or raw_p
+        _, msg_s = send_file_msg(target, resolved_s, caption=caption)
+        return msg_s, False
+
+    return f"أداة غير معروفة: {tool_name}", False
+
+# ==================== فقاعة التقدم الحية بالساعة الرملية ⏳ ====================
+class LiveBubble:
+    def __init__(self, target, header="⏳ *جارٍ العمل على المهمة...*"):
+        self.target = target
+        self.header = header
+        self.msg_id = None
+        self.lock = threading.Lock()
+        self.last_text = ""
+        self.last_ts = 0.0
+        self.can_update = True
+        self.steps = []
+        self.streaming_started = False
+
+    def _render_steps(self):
+        if not self.steps:
+            return self.header
+        lines = [self.header, ""]
+        for idx, (icon, label) in enumerate(self.steps, 1):
+            lines.append(f"{icon} {idx}. {label}")
+        return "\n".join(lines)
+
+    def start(self, initial_step=None):
+        with self.lock:
+            if initial_step:
+                self.steps = [["⏳", initial_step]]
+            text = self._render_steps()
+            self.msg_id = send_text_msg(self.target, text, live=True)
+            self.last_text = text
+            self.last_ts = time.time()
+            self.can_update = self.msg_id is not None
+
+    def push_step(self, label, mark_prev_done=True):
+        with self.lock:
+            if mark_prev_done and self.steps and self.steps[-1][0] == "⏳":
+                self.steps[-1][0] = "✅"
+            self.steps.append(["⏳", label])
+            self._flush_locked(self._render_steps(), force=True)
+
+    def mark_last_done(self, suffix=""):
+        with self.lock:
+            if self.steps and self.steps[-1][0] == "⏳":
+                self.steps[-1][0] = "✅"
+                if suffix:
+                    self.steps[-1][1] = f"{self.steps[-1][1]} ({suffix})"
+            self._flush_locked(self._render_steps(), force=True)
+
+    def set_status(self, text, force=False):
+        with self.lock:
+            if self.steps:
+                if self.steps[-1][0] == "⏳": self.steps[-1][1] = text
+                else: self.steps.append(["⏳", text])
+                rendered = self._render_steps()
+            else:
+                rendered = text
+            self._flush_locked(rendered, force=force)
+
+    def _flush_locked(self, text, force=False):
+        if not self.can_update or self.msg_id is None or text == self.last_text:
+            return
+        now = time.time()
+        if not force and (now - self.last_ts < 0.7):
+            return
+        if update_text_msg(self.target, self.msg_id, text, live=True):
+            self.last_text = text
+            self.last_ts = now
+
+    def stream_partial(self, partial_text):
+        if not partial_text:
+            return
+        m_tag = TOOL_TAG_PREFIX_RE.search(partial_text)
+        clean_part = partial_text[:m_tag.start()].strip() if m_tag else partial_text
+        if not clean_part:
+            return
+        display = clean_part[:MAX_MSG_CHARS - 20] + " ▍"
+        with self.lock:
+            if not self.can_update or self.msg_id is None:
                 return
             now = time.time()
-            if not force and (now - self.last_ts < 0.7):
+            if (now - self.last_ts < STREAM_EDIT_INTERVAL) and (len(partial_text) - len(self.last_text) < 80):
                 return
-            if update_text_msg(self.target, self.msg_id, text, live=True):
-                self.last_text = text
+            self.streaming_started = True
+            if update_text_msg(self.target, self.msg_id, display, live=True):
+                self.last_text = display
                 self.last_ts = now
 
-        def stream_partial(self, partial_text):
-            if not partial_text:
-                return
-            m_tag = TOOL_TAG_PREFIX_RE.search(partial_text)
-            clean_part = partial_text[:m_tag.start()].strip() if m_tag else partial_text
-            if not clean_part:
-                return
-            display = clean_part[:MAX_MSG_CHARS - 20] + " ▍"
-            with self.lock:
-                if not self.can_update or self.msg_id is None:
+    def finish(self, final_text):
+        chunks = smart_split_message(final_text, MAX_MSG_CHARS)
+        first = chunks[0]
+        with self.lock:
+            if self.msg_id is not None and self.can_update:
+                if update_text_msg(self.target, self.msg_id, first, live=False):
+                    for extra in chunks[1:]:
+                        send_text_msg(self.target, extra, live=False)
                     return
-                now = time.time()
-                if (now - self.last_ts < STREAM_EDIT_INTERVAL) and (len(partial_text) - len(self.last_text) < 80):
-                    return
-                self.streaming_started = True
-                if update_text_msg(self.target, self.msg_id, display, live=True):
-                    self.last_text = display
-                    self.last_ts = now
+            for ch in chunks:
+                send_text_msg(self.target, ch, live=False)
 
-        def finish(self, final_text):
-            chunks = [final_text[i:i + MAX_MSG_CHARS] for i in range(0, len(final_text), MAX_MSG_CHARS)] or [final_text]
-            first = chunks[0]
-            with self.lock:
-                if self.msg_id is not None and self.can_update:
-                    if update_text_msg(self.target, self.msg_id, first, live=False):
-                        for extra in chunks[1:]:
-                            send_text_msg(self.target, extra, live=False)
-                        return
-                for ch in chunks:
-                    send_text_msg(self.target, ch, live=False)
+# ==================== استدعاء الذكاء الاصطناعي (الأساسي + الاحتياطي + تتبع الاستهلاك) ====================
+def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prompt=None, max_tokens=4096, allow_stream=True, allowed_tools=None, role="general"):
+    prov = cfg.get("active_provider")
+    use_native_tools = bool(prov and prov.get("api_key") and prov.get("type") in ("openai", "anthropic", "gemini") and allowed_tools)
+    sys_p = system_prompt if system_prompt is not None else build_system_prompt(cfg, role=role, with_tools=bool(allowed_tools), use_xml_tools=(not use_native_tools))
+    in_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(sys_p)
 
-    # ==================== استدعاء الذكاء الاصطناعي (الأساسي + الاحتياطي) ====================
-    def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prompt=None, max_tokens=4096, allow_stream=True):
-        sys_p = system_prompt if system_prompt is not None else build_system_prompt(cfg)
-        prov = cfg.get("active_provider")
-
-        if prov and prov.get("api_key"):
-            if bubble:
-                bubble.push_step(f"الاتصال بالمحرك `{prov['name']}`...")
-            try:
-                def _on_delta(partial):
-                    if bubble and allow_stream:
-                        bubble.stream_partial(partial)
-                reply = call_custom_provider(prov, messages, system_prompt=sys_p, on_delta=_on_delta if allow_stream else None, max_tokens=max_tokens)
-                return reply, prov["name"], ""
-            except Exception as e:
-                err_txt = str(e)
-                log(f"⚠️ فشل المزود الأساسي ({prov['name']}): {err_txt}")
-                fallback_notice = (
-                    f"⚠️ _تعذر الاتصال بالمزود الأساسي (`{prov['name']}`): {err_txt[:140]}_\n"
-                    "🔄 _تم التحويل تلقائياً إلى الشبكة الاحتياطية (Ai H - Gemma 4):_\n\n"
-                )
-                if bubble:
-                    bubble.push_step("تعذر المزود الأساسي — التحويل إلى Ai H الاحتياطي...")
-        else:
-            fallback_notice = ""
-
-        model_list = build_gemma4_trial_list(need_vision)
-        if not model_list:
-            with cache_lock:
-                last_err = model_cache.get("err") or ""
-            raise AIError(
-                f"تعذر جلب نماذج Ai H الاحتياطية: {last_err}" if last_err else "لا توجد نماذج Gemma 4 متاحة حالياً في الطابور.",
-                hint="تحقق من اتصال الإنترنت أو أضف مزوداً خاصاً عبر `/add`."
+    if prov and prov.get("api_key"):
+        if bubble:
+            bubble.push_step(f"الاتصال بالمحرك `{prov['name']}`...")
+        t0 = time.time()
+        try:
+            def _on_delta(partial):
+                if bubble and allow_stream:
+                    bubble.stream_partial(partial)
+            reply, native_calls = call_custom_provider(
+                prov, messages, system_prompt=sys_p,
+                on_delta=_on_delta if allow_stream else None,
+                max_tokens=max_tokens,
+                allowed_tools=(allowed_tools if use_native_tools else None),
             )
-
-        horde_msgs = ([{"role": "system", "content": sys_p}] if sys_p else []) + messages
-
-        def on_attempt(idx, total, model_name):
+            record_usage(prov["name"], (time.time() - t0) * 1000, in_chars, len(reply), ok=True)
+            return reply, native_calls, prov["name"], ""
+        except Exception as e:
+            record_usage(prov["name"], (time.time() - t0) * 1000, in_chars, 0, ok=False)
+            err_txt = str(e)
+            log(f"⚠️ فشل المزود الأساسي ({prov['name']}): {err_txt}")
+            fallback_notice = (
+                f"⚠️ _تعذر الاتصال بالمزود الأساسي (`{prov['name']}`): {err_txt[:140]}_\n"
+                "🔄 _تم التحويل تلقائياً إلى الشبكة الاحتياطية (Ai H - Gemma 4):_\n\n"
+            )
             if bubble:
-                bubble.set_status(f"التجربة عبر الاحتياطي `{short_name(model_name)}` ({idx}/{total})...", force=True)
+                bubble.push_step("تعذر المزود الأساسي — التحويل إلى Ai H الاحتياطي...")
+    else:
+        fallback_notice = ""
 
-        def on_queue(model_name, qpos, wsec):
-            if bubble:
-                wt = f" (~{wsec}ث)" if wsec else ""
-                bubble.set_status(f"في طابور Ai H (`{short_name(model_name)}`) — الموقع: `{qpos}`{wt}")
+    # Fallback: Ai H uses XML tools
+    if use_native_tools and system_prompt is None:
+        sys_p = build_system_prompt(cfg, role=role, with_tools=bool(allowed_tools), use_xml_tools=True)
 
-        def on_delta(partial):
-            if bubble and allow_stream:
-                bubble.stream_partial(partial)
-
-        reply, used_model = try_all_gemma4(
-            horde_msgs,
-            model_list,
-            on_attempt=on_attempt,
-            on_queue=on_queue,
-            on_delta=on_delta if allow_stream else None,
-            max_tokens=min(max_tokens, 2048),
+    model_list = build_gemma4_trial_list(need_vision)
+    if not model_list:
+        with cache_lock:
+            last_err = model_cache.get("err") or ""
+        raise AIError(
+            f"تعذر جلب نماذج Ai H الاحتياطية: {last_err}" if last_err else "لا توجد نماذج Gemma 4 متاحة حالياً في الطابور.",
+            hint="تحقق من اتصال الإنترنت أو أضف مزوداً خاصاً عبر `/add`."
         )
-        return reply, f"Ai H • {short_name(used_model)}", fallback_notice
 
-    # ==================== معالج التطوير الذاتي الجراحي ====================
-    def handle_self_improve(target, item_id, request_text):
-        react_msg(target, item_id, "⏳", add=True)
-        bubble = LiveBubble(target, header="🧩 *التطوير الذاتي الجراحي قيد التنفيذ...*")
-        bubble.start("تحليل طلب التطوير وقراءة خريطة الكود...")
+    horde_msgs = ([{"role": "system", "content": sys_p}] if sys_p else []) + messages
+    def on_attempt(idx, total, model_name):
+        if bubble: bubble.set_status(f"التجربة عبر الاحتياطي `{short_name(model_name)}` ({idx}/{total})...", force=True)
+    def on_queue(model_name, qpos, wsec):
+        if bubble:
+            wt = f" (~{wsec}ث)" if wsec else ""
+            bubble.set_status(f"في طابور Ai H (`{short_name(model_name)}`) — الموقع: `{qpos}`{wt}")
+    def on_delta(partial):
+        if bubble and allow_stream: bubble.stream_partial(partial)
 
-        cfg = load_config()
-        try:
-            outline, total_lines = build_code_outline(__file__)
-            head_txt, _ = read_numbered_lines(__file__, 1, 130)
-            tools_txt, _ = read_numbered_lines(__file__, 450, min(total_lines, 720))
-            tail_txt, _ = read_numbered_lines(__file__, max(1, total_lines - 420), total_lines)
+    t0 = time.time()
+    reply, used_model = try_all_gemma4(horde_msgs, model_list, on_attempt=on_attempt, on_queue=on_queue, on_delta=on_delta if allow_stream else None, max_tokens=min(max_tokens, 2048))
+    record_usage(f"Ai H ({short_name(used_model)})", (time.time() - t0) * 1000, in_chars, len(reply), ok=True)
+    return reply, [], f"Ai H • {short_name(used_model)}", fallback_notice
 
-            improve_prompt = (
-                "أنت مهندس تطوير ذاتي جراحي للوكيل `simplex_agent.py`.\n"
-                "المطلوب: تنفيذ طلب المستخدم بتعديل الأسطر المطلوبة فقط بدقة متناهية دون إعادة كتابة الملف.\n"
-                "إذا كان الطلب يتضمن أداة جديدة، أضفها في `execute_agent_tool` و`TOOLS_SYSTEM_INSTRUCTIONS` أو في `handle_bot_command`.\n\n"
-                "قواعد الصيغة (مهم جداً — التزم بها حرفياً ولا تستخدم JSON):\n"
-                "<EXPLANATION>شرح مختصر وواضح بالعربية للمستخدم</EXPLANATION>\n"
-                "<DANGEROUS>false</DANGEROUS>\n"
-                "<PATCH summary=\"وصف التعديل\">\n"
-                "<SEARCH>\n"
-                "النص الأصلي المطابق حرفياً بدون أرقام الأسطر\n"
-                "</SEARCH>\n"
-                "<REPLACE>\n"
-                "النص الجديد البديل\n"
-                "</REPLACE>\n"
-                "</PATCH>\n\n"
-                "قواعد أمان:\n"
-                "1) لا تضع أرقام الأسطر داخل <SEARCH> أو <REPLACE>.\n"
-                "2) تأكد أن <SEARCH> مطابق حرفياً وفريد في الملف.\n"
-                "3) لا تحذف حماية الأوامر الخطيرة (`check_dangerous_intent`) أو قفل المالك (`owner_contact_id`).\n\n"
-                f"طلب المستخدم: {request_text}\n\n"
-                f"--- خريطة الدوال ({total_lines} سطر) ---\n{outline}\n\n"
-                f"--- بداية الملف (1-130) ---\n{head_txt}\n\n"
-                f"--- قسم الأدوات (450-720) ---\n{tools_txt}\n\n"
-                f"--- نهاية الملف ({max(1, total_lines - 420)}-{total_lines}) ---\n{tail_txt}"
-            )
+# ==================== معالج التطوير الذاتي الجراحي الموثوق ====================
+IMPROVE_INTENT_RE = re.compile(
+    r"(^/improve\b|^/evolve\b|طور نفسك|طوّر نفسك|حسن نفسك|حسّن نفسك|عدل نفسك|عدّل نفسك|"
+    r"أضف ميزة|اضف ميزة|أضف لنفسك|اضف لنفسك|تطوير ذاتي|حدث كودك|حدّث كودك|improve yourself|upgrade yourself|add feature)",
+    re.I,
+)
 
-            bubble.push_step("تصميم التعديل الجراحي عبر الذكاء الاصطناعي...")
-            raw_reply, used_m, _ = invoke_ai_unified(
-                [{"role": "user", "content": improve_prompt}],
-                cfg,
-                bubble=None,
-                system_prompt="أنت مهندس برمجيات خبير تُرجع التعديلات بصيغة <EXPLANATION> و<PATCH><SEARCH>...</SEARCH><REPLACE>...</REPLACE></PATCH> فقط.",
-                max_tokens=4096,
-                allow_stream=False,
-            )
+def handle_self_improve(target, item_id, request_text):
+    react_msg(target, item_id, "⏳", add=True)
+    bubble = LiveBubble(target, header="🧩 *التطوير الذاتي الجراحي قيد التنفيذ...*")
+    bubble.start("تحليل خريطة الدوال واستخراج المقاطع ذات الصلة...")
 
-            bubble.push_step("تحليل خطة التعديل وفحص الأمان...")
-            plan = parse_patch_plan(raw_reply)
-            patches = plan.get("patches") or []
-            explanation = plan.get("explanation") or "تم تطبيق التحسين المطلوب."
+    cfg = load_config()
+    try:
+        outline, total_lines = build_code_outline(__file__)
+        symbols_ctx = get_ast_symbol_code(__file__, {
+            "ROLE_PROFILES", "TOOL_DEFS", "execute_agent_tool",
+            "handle_bot_command", "run_ai_job", "welcome_text",
+        })
+        head_txt, _ = read_numbered_lines(__file__, 1, 120)
 
-            if not patches:
-                bubble.finish(f"💡 {explanation}\n\n_(لم يلزم تعديل أي سطر برمجي.)_")
-                react_msg(target, item_id, "⏳", add=False)
-                react_msg(target, item_id, "✅", add=True)
-                return
+        improve_prompt = (
+            "أنت مهندس تطوير ذاتي جراحي للوكيل `simplex_agent.py`.\n"
+            "المطلوب: تنفيذ طلب المستخدم بتعديل الأسطر المطلوبة فقط بدقة متناهية.\n"
+            "إذا أضفت أداة جديدة: أضفها في `TOOL_DEFS`، وفي `ROLE_PROFILES` المناسبة، وفي `execute_agent_tool`.\n\n"
+            "قواعد الصيغة (التزم بها حرفياً ولا تستخدم JSON):\n"
+            "<EXPLANATION>شرح مختصر وواضح بالعربية للمستخدم</EXPLANATION>\n"
+            "<DANGEROUS>false</DANGEROUS>\n"
+            "<PATCH summary=\"وصف التعديل\">\n"
+            "<SEARCH>\n"
+            "النص الأصلي المطابق حرفياً بدون أرقام الأسطر\n"
+            "</SEARCH>\n"
+            "<REPLACE>\n"
+            "النص الجديد البديل\n"
+            "</REPLACE>\n"
+            "</PATCH>\n\n"
+            "قواعد أمان:\n"
+            "1) لا تضع أرقام الأسطر داخل <SEARCH> أو <REPLACE>.\n"
+            "2) تأكد أن <SEARCH> مطابق حرفياً وفريد في الملف.\n"
+            "3) لا تحذف حماية الأوامر الخطيرة (`check_dangerous_intent`) أو قفل المالك (`owner_contact_id`).\n\n"
+            f"طلب المستخدم: {request_text}\n\n"
+            f"--- خريطة الدوال ({total_lines} سطر) ---\n{outline}\n\n"
+            f"--- بداية الملف ---\n{head_txt}\n\n"
+            f"--- الدوال الرئيسية المعنية بالتطوير ---\n{symbols_ctx}"
+        )
 
-            combined_new = "\n".join((p.get("replace") or "") for p in patches)
-            if plan.get("dangerous") or check_dangerous_intent(combined_new):
-                code = str(random.randint(1000, 9999))
-                pending_confirmations[target] = {
-                    "code": code,
-                    "type": "self_improve",
-                    "expires": time.time() + 90,
-                    "payload": {"patches": patches, "explanation": explanation},
-                }
-                bubble.finish(
-                    f"⚠️ *تنبيه أمان قبل التعديل الذاتي!*\n"
-                    f"• *التغيير المقترح:* {explanation}\n"
-                    "• يتضمن التعديل عمليات حساسة على النظام.\n\n"
-                    f"للتأكيد بوعي أرسل: `تأكيد {code}`\nأو أرسل `/cancel` للإلغاء."
-                )
-                react_msg(target, item_id, "⏳", add=False)
-                react_msg(target, item_id, "🛡️", add=True)
-                return
+        bubble.push_step("تصميم التعديل الجراحي عبر الذكاء الاصطناعي...")
+        raw_reply, _, _, _ = invoke_ai_unified(
+            [{"role": "user", "content": improve_prompt}],
+            cfg, bubble=None,
+            system_prompt="أنت مهندس برمجيات خبير تُرجع التعديلات بصيغة <EXPLANATION> و<PATCH><SEARCH>...</SEARCH><REPLACE>...</REPLACE></PATCH> فقط.",
+            max_tokens=4096, allow_stream=False,
+        )
 
-            bubble.push_step("تطبيق التعديل الجراحي والتحقق من صحة البناء...")
-            try:
-                applied = apply_surgical_patches(__file__, patches)
-            except Exception as patch_err:
-                bubble.push_step("إعادة ضبط مطابقة الأسطر تلقائياً...")
-                fix_prompt = (
-                    f"فشل تطبيق التعديل بسبب: {patch_err}\n"
-                    "أعد إرسال <PATCH> فقط بحيث يكون <SEARCH> مطابقاً حرفياً للنص في الملف."
-                )
-                raw_retry, _, _ = invoke_ai_unified(
-                    [{"role": "user", "content": improve_prompt}, {"role": "assistant", "content": raw_reply}, {"role": "user", "content": fix_prompt}],
-                    cfg,
-                    bubble=None,
-                    system_prompt="أنت مهندس برمجيات خبير تُرجع <PATCH><SEARCH>...</SEARCH><REPLACE>...</REPLACE></PATCH> بدقة حرفية.",
-                    max_tokens=4096,
-                    allow_stream=False,
-                )
-                plan2 = parse_patch_plan(raw_retry)
-                patches2 = plan2.get("patches") or []
-                applied = apply_surgical_patches(__file__, patches2)
+        bubble.push_step("تحليل خطة التعديل وفحص الأمان...")
+        plan = parse_patch_plan(raw_reply)
+        patches = plan.get("patches") or []
+        explanation = plan.get("explanation") or "تم تطبيق التحسين المطلوب."
 
-            summary_bullets = "\n".join(f"• {a}" for a in applied)
-            bubble.finish(
-                f"🎉 *تم تطوير الوكيل بنجاح!*\n\n"
-                f"✨ *ما الجديد؟*\n{explanation}\n\n"
-                f"🔧 *التعديلات المطبقة ({len(applied)}):*\n{summary_bullets}\n\n"
-                f"🔄 _أعيد تشغيل نفسي الآن لتفعيل التحديث فوراً..._ ⚡"
-            )
-            save_pending_restart_notify(target, bubble.msg_id, kind="improve")
+        if not patches:
+            bubble.finish(f"💡 {explanation}\n\n_(لم يلزم تعديل أي سطر برمجي.)_")
             react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "🎉", add=True)
-            time.sleep(1.0)
-            save_histories()
-            os.execv(sys.executable, [sys.executable] + sys.argv)
-
-        except Exception as e:
-            bubble.finish(format_user_error("تعذر إتمام التطوير الذاتي", e))
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "😢", add=True)
-
-    # ==================== معالج الأوامر الرئيسية (تعمل حتى بدون AI) ====================
-    def test_and_save_provider(target, item_id, prov, bubble=None):
-        if bubble is None:
-            bubble = LiveBubble(target, header="⏳ *جارٍ ربط واختبار المزود...*")
-            bubble.start(f"اختبار الاتصال بـ `{prov['name']}`...")
-        else:
-            bubble.push_step(f"اختبار الاتصال بـ `{prov['name']}`...")
-        try:
-            reply, ms = test_provider(prov)
-            cfg = load_config()
-            cfg["active_provider"] = prov
-            saved = [p for p in (cfg.get("saved_providers") or []) if p.get("name") != prov["name"]]
-            saved.insert(0, prov)
-            cfg["saved_providers"] = saved[:30]
-            save_config(cfg)
-            bubble.finish(
-                f"🎉 *تم ربط واختبار المزود بنجاح!*\n\n"
-                f"• 🤖 *المزود:* `{prov['name']}`\n"
-                f"• 🌐 *الواجهة:* `{prov['type']}`\n"
-                f"• ⚡ *زمن الاستجابة:* `{ms} ms`\n"
-                f"• 💬 *رد الاختبار:* `{reply[:80]}`\n\n"
-                "أصبح هذا المزود هو محركك الأساسي الآن، مع بقاء Ai H احتياطياً تلقائياً! 🚀"
-            )
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "🎉", add=True)
-        except Exception as e:
-            bubble.finish(format_user_error("فشل اختبار المزود — لم يتم حفظه", e))
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "😢", add=True)
-
-    def handle_interactive_followup(target, item_id, text, image_bytes=None, filename="", inline_data_url=None):
-        st = interactive_state.get(target)
-        if not st:
-            return False
-        if text.strip().lower() in ("/cancel", "الغاء", "إلغاء"):
-            interactive_state.pop(target, None)
-            send_text_msg(target, "👌 تم إلغاء العملية الحالية.", live=False)
-            return True
-
-        mode = st.get("mode")
-        if mode == "awaiting_avatar":
-            if image_bytes is None and inline_data_url is None:
-                send_text_msg(target, "🖼️ أرسل الآن *صورة* لتعيينها صورةً للوكيل (أو أرسل `/cancel` للإلغاء).", live=False)
-                return True
-            interactive_state.pop(target, None)
-            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث صورة الوكيل...*")
-            bubble.start("تجهيز الصورة وضغطها لتناسب SimpleX...")
-            try:
-                avatar_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url, max_bytes=AVATAR_MAX_BYTES)
-                bubble.push_step("رفع الصورة وتحديث الملف الشخصي...")
-                ok_p, err_p = update_simplex_profile(avatar_data_url=avatar_url)
-                if not ok_p:
-                    raise RuntimeError(err_p)
-                cfg = load_config()
-                cfg["bot_avatar"] = avatar_url
-                save_config(cfg)
-                bubble.finish("🤩 *رائع! تم تغيير صورة الوكيل في SimpleX Chat بنجاح!* ✨")
-                react_msg(target, item_id, "🤩", add=True)
-            except Exception as e:
-                bubble.finish(format_user_error("تعذر تحديث الصورة", e))
-            return True
-
-        if mode == "awaiting_bio":
-            new_bio = text.strip()
-            if not new_bio:
-                send_text_msg(target, "📝 أرسل الآن *الوصف الجديد* للوكيل (أو أرسل `/cancel` للإلغاء).", live=False)
-                return True
-            interactive_state.pop(target, None)
-            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث وصف الوكيل...*")
-            bubble.start("تحديث الوصف في SimpleX Chat...")
-            ok_p, err_p = update_simplex_profile(bio=new_bio)
-            if not ok_p:
-                bubble.finish(format_user_error("تعذر تحديث الوصف", RuntimeError(err_p)))
-                return True
-            cfg = load_config()
-            cfg["bot_bio"] = new_bio
-            save_config(cfg)
-            bubble.finish(f"🎉 *تم تحديث وصف الوكيل بنجاح!*\n• 📝 *الوصف الجديد:* {new_bio}")
             react_msg(target, item_id, "✅", add=True)
-            return True
+            return
 
-        if mode == "add_wizard":
-            step = st.get("step")
-            data = st.get("data", {})
-            t = text.strip()
-            if step == "choose":
-                if "curl " in t.lower():
-                    interactive_state.pop(target, None)
-                    try:
-                        prov = parse_curl_command(t)
-                        test_and_save_provider(target, item_id, prov)
-                    except Exception as e:
-                        send_text_msg(target, format_user_error("خطأ في تحليل curl", e), live=False)
-                    return True
-                choice_map = {"1": "openai", "2": "anthropic", "3": "gemini", "4": "custom",
-                              "openai": "openai", "anthropic": "anthropic", "gemini": "gemini", "custom": "custom"}
-                ptype = choice_map.get(t.lower())
-                if not ptype:
-                    send_text_msg(target, "اختر رقماً من 1 إلى 4، أو الصق كود `curl` مباشرة (أو `/cancel`):", live=False)
-                    return True
-                data["type"] = ptype
-                defaults = {
-                    "openai": "https://api.openai.com/v1/chat/completions",
-                    "anthropic": "https://api.anthropic.com/v1/messages",
-                    "gemini": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                }
-                if ptype in defaults:
-                    data["default_ep"] = defaults[ptype]
-                    st["step"] = "endpoint"
-                    send_text_msg(target, f"🌐 أرسل رابط **Endpoint** (أو أرسل `افتراضي` لاستخدام:\n`{defaults[ptype]}`):", live=False)
-                else:
-                    st["step"] = "endpoint"
-                    send_text_msg(target, "🌐 أرسل رابط **Endpoint** الكامل:", live=False)
-                return True
+        combined_new = "\n".join((p.get("replace") or "") for p in patches)
+        if plan.get("dangerous") or check_dangerous_intent(combined_new):
+            code = str(random.randint(1000, 9999))
+            pending_confirmations[target] = {
+                "code": code, "type": "self_improve", "expires": time.time() + 90,
+                "payload": {"patches": patches, "explanation": explanation},
+            }
+            bubble.finish(
+                f"⚠️ *تنبيه أمان قبل التعديل الذاتي!*\n"
+                f"• *التغيير المقترح:* {explanation}\n\n"
+                f"للتأكيد بوعي أرسل: `تأكيد {code}`\nأو `/cancel` للإلغاء."
+            )
+            react_msg(target, item_id, "⏳", add=False)
+            react_msg(target, item_id, "🛡️", add=True)
+            return
 
-            if step == "endpoint":
-                if t in ("افتراضي", "default", "-") and data.get("default_ep"):
-                    data["endpoint"] = data["default_ep"]
-                else:
-                    data["endpoint"] = t
-                st["step"] = "apikey"
-                send_text_msg(target, "🔑 أرسل الآن مفتاح **ApiKey** الخاص بك:", live=False)
-                return True
+        # حفظ نسخة أمان سريعة قبل التطوير
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        shutil.copy2(__file__, os.path.join(BACKUP_DIR, "pre_improve_latest.py"))
 
-            if step == "apikey":
-                if len(t) < 6:
-                    send_text_msg(target, "⚠️ مفتاح ApiKey قصير جداً أو غير صالح. أرسله مرة أخرى:", live=False)
-                    return True
-                data["api_key"] = t
-                st["step"] = "model"
-                send_text_msg(target, "🤖 أرسل اسم **النموذج** (مثلاً `gpt-4o-mini` أو `claude-3-5-sonnet-latest` أو `gemini-2.5-flash`) أو أرسل `افتراضي`:", live=False)
-                return True
+        bubble.push_step("تطبيق التعديل الجراحي والتحقق من صحة البناء...")
+        try:
+            applied = apply_surgical_patches(__file__, patches)
+        except Exception as patch_err:
+            bubble.push_step("إعادة ضبط مطابقة الأسطر تلقائياً...")
+            fix_prompt = f"فشل تطبيق التعديل بسبب: {patch_err}\nأعد إرسال <PATCH> فقط بحيث يكون <SEARCH> مطابقاً حرفياً للنص."
+            raw_retry, _, _, _ = invoke_ai_unified(
+                [{"role": "user", "content": improve_prompt}, {"role": "assistant", "content": raw_reply}, {"role": "user", "content": fix_prompt}],
+                cfg, bubble=None,
+                system_prompt="أنت مهندس برمجيات خبير تُرجع <PATCH><SEARCH>...</SEARCH><REPLACE>...</REPLACE></PATCH> بدقة حرفية.",
+                max_tokens=4096, allow_stream=False,
+            )
+            plan2 = parse_patch_plan(raw_retry)
+            applied = apply_surgical_patches(__file__, plan2.get("patches") or [])
 
-            if step == "model":
-                interactive_state.pop(target, None)
-                def_models = {"openai": "gpt-4o-mini", "anthropic": "claude-3-5-sonnet-latest", "gemini": "gemini-2.5-flash", "custom": "default"}
-                model = def_models.get(data["type"], "default") if t in ("افتراضي", "default", "-") else t
-                prov = {
-                    "type": data["type"],
-                    "name": f"{data['type'].upper()} ({model})",
-                    "endpoint": data["endpoint"],
-                    "api_key": data["api_key"],
-                    "model": model,
-                    "headers": {},
-                }
-                test_and_save_provider(target, item_id, prov)
-                return True
+        # وضع علامة التطوير الذاتي حتى لا يمسحه SimpleXAgent.sh عند restart
+        with open(SELF_IMPROVED_FLAG, "w", encoding="utf-8") as ff:
+            ff.write(time.strftime("%Y-%m-%d %H:%M:%S"))
 
+        summary_bullets = "\n".join(f"• {a}" for a in applied)
+        bubble.finish(
+            f"🎉 *تم تطوير الوكيل بنجاح!*\n\n"
+            f"✨ *ما الجديد؟*\n{explanation}\n\n"
+            f"🔧 *التعديلات المطبقة ({len(applied)}):*\n{summary_bullets}\n\n"
+            f"🔄 _أعيد تشغيل نفسي الآن لتفعيل التحديث فوراً (ومحفوظ ضد إعادة التشغيل)..._ ⚡"
+        )
+        save_pending_restart_notify(target, bubble.msg_id, kind="improve")
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "🎉", add=True)
+        time.sleep(1.0)
+        save_histories()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    except Exception as e:
+        bubble.finish(format_user_error("تعذر إتمام التطوير الذاتي", e))
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "😢", add=True)
+
+# ==================== معالج الأوامر الرئيسية ====================
+def test_and_save_provider(target, item_id, prov, bubble=None):
+    if bubble is None:
+        bubble = LiveBubble(target, header="⏳ *جارٍ ربط واختبار المزود...*")
+        bubble.start(f"اختبار الاتصال بـ `{prov['name']}`...")
+    else:
+        bubble.push_step(f"اختبار الاتصال بـ `{prov['name']}`...")
+    try:
+        reply, ms = test_provider(prov)
+        cfg = load_config()
+        cfg["active_provider"] = prov
+        saved = [p for p in (cfg.get("saved_providers") or []) if p.get("name") != prov["name"]]
+        saved.insert(0, prov)
+        cfg["saved_providers"] = saved[:30]
+        save_config(cfg)
+        bubble.finish(
+            f"🎉 *تم ربط واختبار المزود بنجاح!*\n\n"
+            f"• 🤖 *المزود:* `{prov['name']}`\n"
+            f"• 🌐 *الواجهة:* `{prov['type']}` (Native Tools مفعّل ⚡)\n"
+            f"• ⚡ *زمن الاستجابة:* `{ms} ms`\n"
+            f"• 💬 *رد الاختبار:* `{reply[:80]}`"
+        )
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "🎉", add=True)
+    except Exception as e:
+        bubble.finish(format_user_error("فشل اختبار المزود — لم يتم حفظه", e))
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "😢", add=True)
+
+def handle_interactive_followup(target, item_id, text, image_bytes=None, filename="", inline_data_url=None):
+    st = interactive_state.get(target)
+    if not st:
         return False
+    if text.strip().lower() in ("/cancel", "الغاء", "إلغاء"):
+        interactive_state.pop(target, None)
+        send_text_msg(target, "👌 تم إلغاء العملية الحالية.", live=False)
+        return True
 
-    def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="", inline_data_url=None):
-        parts = cmd_text.strip().split(None, 1)
-        cmd = parts[0].lower()
-        rest = parts[1].strip() if len(parts) > 1 else ""
-        cfg = load_config()
-
-        if cmd in ("/start", "/help"):
-            react_msg(target, item_id, "👍", add=True)
-            send_long_reply(target, welcome_text(cfg))
+    mode = st.get("mode")
+    if mode == "awaiting_avatar":
+        if image_bytes is None and inline_data_url is None:
+            send_text_msg(target, "🖼️ أرسل الآن *صورة* لتعيينها صورةً للوكيل (أو `/cancel` للإلغاء).", live=False)
             return True
+        interactive_state.pop(target, None)
+        bubble = LiveBubble(target, header="⏳ *جارٍ تحديث صورة الوكيل...*")
+        bubble.start("تجهيز الصورة وضغطها لتناسب SimpleX...")
+        try:
+            avatar_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url, max_bytes=AVATAR_MAX_BYTES)
+            ok_p, err_p = update_simplex_profile(avatar_data_url=avatar_url)
+            if not ok_p: raise RuntimeError(err_p)
+            cfg = load_config(); cfg["bot_avatar"] = avatar_url; save_config(cfg)
+            bubble.finish("🤩 *تم تغيير صورة الوكيل في SimpleX Chat بنجاح!* ✨")
+            react_msg(target, item_id, "🤩", add=True)
+        except Exception as e:
+            bubble.finish(format_user_error("تعذر تحديث الصورة", e))
+        return True
 
-        if cmd in ("/send", "/sendfile", "/getfile"):
-            if not rest:
-                send_text_msg(target, "📤 أرسل مسار الملف هكذا:\n`/send /path/to/file.pdf`\nأو مع وصف:\n`/send report.zip | نسخة المشروع النهائية`", live=False)
+    if mode == "awaiting_bio":
+        new_bio = text.strip()
+        if not new_bio:
+            send_text_msg(target, "📝 أرسل الآن *الوصف الجديد* للوكيل (أو `/cancel` للإلغاء).", live=False)
+            return True
+        interactive_state.pop(target, None)
+        bubble = LiveBubble(target, header="⏳ *جارٍ تحديث وصف الوكيل...*")
+        bubble.start("تحديث الوصف في SimpleX Chat...")
+        ok_p, err_p = update_simplex_profile(bio=new_bio)
+        if not ok_p:
+            bubble.finish(format_user_error("تعذر تحديث الوصف", RuntimeError(err_p)))
+            return True
+        cfg = load_config(); cfg["bot_bio"] = new_bio; save_config(cfg)
+        bubble.finish(f"🎉 *تم تحديث وصف الوكيل بنجاح!*\n• 📝 *الوصف الجديد:* {new_bio}")
+        react_msg(target, item_id, "✅", add=True)
+        return True
+
+    if mode == "add_wizard":
+        step = st.get("step"); data = st.get("data", {}); t = text.strip()
+        if step == "choose":
+            if "curl " in t.lower():
+                interactive_state.pop(target, None)
+                try: test_and_save_provider(target, item_id, parse_curl_command(t))
+                except Exception as e: send_text_msg(target, format_user_error("خطأ في تحليل curl", e), live=False)
                 return True
-            if "|" in rest:
-                fpath_arg, cap_arg = [x.strip() for x in rest.split("|", 1)]
+            ptype = {"1": "openai", "2": "anthropic", "3": "gemini", "4": "custom", "openai": "openai", "anthropic": "anthropic", "gemini": "gemini", "custom": "custom"}.get(t.lower())
+            if not ptype:
+                send_text_msg(target, "اختر رقماً من 1 إلى 4، أو الصق كود `curl` مباشرة (أو `/cancel`):", live=False)
+                return True
+            data["type"] = ptype
+            defaults = {
+                "openai": "https://api.openai.com/v1/chat/completions",
+                "anthropic": "https://api.anthropic.com/v1/messages",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            }
+            st["step"] = "endpoint"
+            if ptype in defaults:
+                data["default_ep"] = defaults[ptype]
+                send_text_msg(target, f"🌐 أرسل رابط **Endpoint** (أو أرسل `افتراضي` لاستخدام:\n`{defaults[ptype]}`):", live=False)
             else:
-                fpath_arg, cap_arg = rest.strip(), ""
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="📤 *جارٍ إرسال الملف...*")
-            bubble.start(f"تجهيز وإرسال: `{os.path.basename(fpath_arg)}`")
-            ok_s, msg_s = send_file_msg(target, fpath_arg, caption=cap_arg)
-            bubble.finish(f"{'✅' if ok_s else '❌'} {msg_s}")
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅" if ok_s else "😢", add=True)
+                send_text_msg(target, "🌐 أرسل رابط **Endpoint** الكامل:", live=False)
             return True
-
-        if cmd == "/files":
-            lines = [f"📂 *مجلد المشاريع:* `{PROJECTS_DIR}`", f"📁 *مجلد SimpleX:* `{FILES_DIR}`\n"]
-            found = []
-            for d in (PROJECTS_DIR, FILES_DIR):
-                if os.path.isdir(d):
-                    for fn in os.listdir(d):
-                        fp = os.path.join(d, fn)
-                        if os.path.isfile(fp):
-                            found.append((os.path.getmtime(fp), fn, os.path.getsize(fp), fp))
-            found.sort(reverse=True)
-            if not found:
-                lines.append("_(لا توجد ملفات محفوظة حالياً.)_")
-            else:
-                lines.append(f"*أحدث الملفات ({min(len(found), 20)} من {len(found)}):*")
-                for _, fn, sz, fp in found[:20]:
-                    lines.append(f"• `{fn}` ({human_size(sz)}) — `{fp}`")
-                lines.append("\n💡 _استخدم `/send <المسار>` لإرسال أي ملف إلى الدردشة._")
-            send_long_reply(target, "\n".join(lines))
+        if step == "endpoint":
+            data["endpoint"] = data["default_ep"] if (t in ("افتراضي", "default", "-") and data.get("default_ep")) else t
+            st["step"] = "apikey"
+            send_text_msg(target, "🔑 أرسل الآن مفتاح **ApiKey** الخاص بك:", live=False)
             return True
-
-        if cmd == "/sysinfo":
-            react_msg(target, item_id, "⏳", add=True)
-            info_txt = collect_device_info()
-            send_long_reply(target, info_txt)
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅", add=True)
-            return True
-
-        if cmd == "/exec":
-            if not rest:
-                send_text_msg(target, "💻 أرسل الأمر بعد `/exec`، مثال:\n`/exec uname -a && df -h`", live=False)
+        if step == "apikey":
+            if len(t) < 6:
+                send_text_msg(target, "⚠️ مفتاح ApiKey قصير جداً. أرسله مرة أخرى:", live=False)
                 return True
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ تنفيذ أمر النظام...*")
-            bubble.start(f"تشغيل: `{rest[:60]}`")
-            cur_cwd = get_target_cwd(target)
-            ok_run, out, new_cwd = execute_shell_with_cwd(rest, cwd=cur_cwd)
-            if new_cwd:
-                chat_cwds[target] = new_cwd
-            if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
-                reason = out.split(":", 1)[1]
-                code = str(random.randint(1000, 9999))
-                pending_confirmations[target] = {
-                    "code": code,
-                    "type": "exec_cmd",
-                    "expires": time.time() + 120,
-                    "payload": rest,
-                }
-                react_msg(target, item_id, "⏳", add=False)
-                react_msg(target, item_id, "🛡️", add=True)
-                bubble.finish(
-                    f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n"
-                    f"• *الأمر:* `{rest}`\n"
-                    f"• *السبب:* {reason}\n\n"
-                    f"للتنفيذ أرسل الرقم التالي فقط: `{code}`\nللإلغاء أرسل: `/cancel`"
-                )
-                return True
-            icon = "✅" if ok_run else "⚠️"
-            bubble.finish(f"{icon} *نتيجة الأمر* (`{rest[:50]}`):\n```\n{out}\n```")
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅" if ok_run else "⚠️", add=True)
+            data["api_key"] = t; st["step"] = "model"
+            send_text_msg(target, "🤖 أرسل اسم **النموذج** (مثلاً `gpt-4o-mini` أو `claude-3-5-sonnet-latest` أو `gemini-2.5-flash`) أو `افتراضي`:", live=False)
             return True
-
-        if cmd == "/cancel":
+        if step == "model":
             interactive_state.pop(target, None)
-            pending_confirmations.pop(target, None)
-            send_text_msg(target, "👌 تم إلغاء الإجراء المعلق.", live=False)
+            def_models = {"openai": "gpt-4o-mini", "anthropic": "claude-3-5-sonnet-latest", "gemini": "gemini-2.5-flash", "custom": "default"}
+            model = def_models.get(data["type"], "default") if t in ("افتراضي", "default", "-") else t
+            prov = {"type": data["type"], "name": f"{data['type'].upper()} ({model})", "endpoint": data["endpoint"], "api_key": data["api_key"], "model": model, "headers": {}}
+            test_and_save_provider(target, item_id, prov)
             return True
+    return False
 
-        if cmd in ("/new", "/clear", "/reset"):
-            with history_lock:
-                chat_histories.pop(target, None)
-            chat_summaries.pop(target, None)
-            chat_cwds.pop(target, None)
-            save_histories()
-            send_text_msg(target, "🧹 *تم مسح ذاكرة المحادثة بنجاح!* ✨\nجاهز لبداية جديدة ومنعشة!", live=False)
-            return True
+def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="", inline_data_url=None):
+    parts = cmd_text.strip().split(None, 1)
+    cmd = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    cfg = load_config()
 
-        if cmd == "/add":
-            if not rest:
-                interactive_state[target] = {"mode": "add_wizard", "step": "choose", "data": {}}
-                send_text_msg(
-                    target,
-                    "🔌 *إضافة مزود ذكاء اصطناعي جديد*\n\n"
-                    "يمكنك إرسال كود `curl` مباشرة الآن، أو اختيار الرقم المناسب:\n"
-                    "1️⃣ OpenAI (أو أي واجهة متوافقة)\n"
-                    "2️⃣ Anthropic (Claude)\n"
-                    "3️⃣ Google Gemini\n"
-                    "4️⃣ Custom (مخصص)\n\n"
-                    "_(أو أرسل `/cancel` للإلغاء)_",
-                    live=False,
-                )
-                return True
-            if "curl " in rest.lower() or rest.lower().startswith("curl"):
-                try:
-                    prov = parse_curl_command(rest)
-                    test_and_save_provider(target, item_id, prov)
-                except Exception as e:
-                    send_text_msg(target, format_user_error("تعذر قبول كود curl", e), live=False)
-                return True
-            args = rest.split()
-            if len(args) >= 3:
-                ptype = args[0].lower()
-                if ptype not in ("openai", "anthropic", "gemini", "custom"):
-                    send_text_msg(target, "⚠️ النوع غير مدعوم. استخدم: `openai` أو `anthropic` أو `gemini` أو `custom` (أو الصق `curl`).", live=False)
-                    return True
-                ep = args[1]
-                key = args[2]
-                model = args[3] if len(args) > 3 else {"openai": "gpt-4o-mini", "anthropic": "claude-3-5-sonnet-latest", "gemini": "gemini-2.5-flash"}.get(ptype, "default")
-                prov = {"type": ptype, "name": f"{ptype.upper()} ({model})", "endpoint": ep, "api_key": key, "model": model, "headers": {}}
-                test_and_save_provider(target, item_id, prov)
-                return True
-            send_text_msg(target, "⚠️ الصيغة: `/add <type> <endpoint> <apikey> [model]`\nأو الصق أمر `curl` بعد `/add`، أو أرسل `/add` فقط للمعالج التفاعلي!", live=False)
-            return True
+    if cmd in ("/start", "/help"):
+        react_msg(target, item_id, "👍", add=True)
+        send_long_reply(target, welcome_text(cfg))
+        return True
 
-        if cmd == "/backup":
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ النسخ الاحتياطي...*")
-            bubble.start("ضغط الإعدادات والكود وقواعد البيانات محلياً...")
-            try:
-                bpath, sz_kb, removed = perform_user_backup()
-                bubble.finish(
-                    f"✅ *تم إنشاء النسخة الاحتياطية بنجاح!*\n"
-                    f"• 📁 الملف: `{os.path.basename(bpath)}`\n"
-                    f"• ⚖️ الحجم: `{sz_kb} KB`\n"
-                    f"• 🧹 النسخ القديمة المحذوفة: `{removed}` (مع الاحتفاظ بنسخة النظام الأصلية 🛡️)"
-                )
-                react_msg(target, item_id, "⏳", add=False)
-                react_msg(target, item_id, "🎉", add=True)
-            except Exception as e:
-                bubble.finish(format_user_error("فشل النسخ الاحتياطي", e))
-                react_msg(target, item_id, "⏳", add=False)
-            return True
-
-        if cmd == "/restore":
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ استعادة النسخة الاحتياطية...*")
-            bubble.start("فك الأرشيف وتحديث الملفات...")
-            try:
-                kind = perform_restore(force_system=False)
-                bubble.finish(f"✅ *تمت الاستعادة بنجاح من:* `{kind}`\n🔄 _إعادة تحميل الوكيل الآن..._")
-                save_pending_restart_notify(target, bubble.msg_id, kind="restore")
-                react_msg(target, item_id, "⏳", add=False)
-                time.sleep(0.8)
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-            except Exception as e:
-                bubble.finish(format_user_error("فشلت الاستعادة", e))
-                react_msg(target, item_id, "⏳", add=False)
-            return True
-
-        if cmd == "/restoresys":
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ استعادة نسخة النظام الأصلية...*")
-            bubble.start("استرجاع الملفات الأساسية للنظام...")
-            try:
-                kind = perform_restore(force_system=True)
-                bubble.finish(f"✅ *تمت استعادة {kind} بنجاح!*\n🔄 _إعادة تشغيل الوكيل الآن..._")
-                save_pending_restart_notify(target, bubble.msg_id, kind="restoresys")
-                react_msg(target, item_id, "⏳", add=False)
-                time.sleep(0.8)
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-            except Exception as e:
-                bubble.finish(format_user_error("فشلت استعادة النظام", e))
-                react_msg(target, item_id, "⏳", add=False)
-            return True
-
-        if cmd == "/rename":
-            if not rest:
-                send_text_msg(target, "✏️ أرسل الاسم الجديد هكذا:\n`/rename مساعدي الذكي`\nأو مع الوصف:\n`/rename مساعدي الذكي | خبيري الشخصي اليومي`", live=False)
-                return True
-            if "|" in rest:
-                new_name, new_bio = [x.strip() for x in rest.split("|", 1)]
-            else:
-                new_name, new_bio = rest.strip(), None
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث الهوية...*")
-            bubble.start("تحديث اسم الوكيل في SimpleX Chat...")
-            ok_p, err_p = update_simplex_profile(display_name=new_name, bio=new_bio)
-            if not ok_p:
-                bubble.finish(format_user_error("تعذر تحديث ملف SimpleX", RuntimeError(err_p)))
-                react_msg(target, item_id, "⏳", add=False)
-                return True
-            cfg["bot_name"] = new_name
-            if new_bio is not None:
-                cfg["bot_bio"] = new_bio
-            save_config(cfg)
-            bio_line = f"\n• 📝 *الوصف:* {new_bio}" if new_bio else ""
-            bubble.finish(f"🎉 *تم تغيير الهوية بنجاح!*\n• 🏷️ *الاسم الجديد:* *{new_name}*{bio_line}")
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅", add=True)
-            return True
-
-        if cmd in ("/rebio", "/bio", "/desc", "/setbio"):
-            if not rest:
-                interactive_state[target] = {"mode": "awaiting_bio"}
-                cur_bio = cfg.get("bot_bio") or "غير محدد"
-                send_text_msg(
-                    target,
-                    f"📝 *تعديل وصف الوكيل (Bio)*\n"
-                    f"• الوصف الحالي: _{cur_bio}_\n\n"
-                    "أرسل الآن **الوصف الجديد** مباشرة (أو أرسل `/cancel` للإلغاء):",
-                    live=False,
-                )
-                return True
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث وصف الوكيل...*")
-            bubble.start("تحديث الوصف في SimpleX Chat...")
-            ok_p, err_p = update_simplex_profile(bio=rest)
-            if not ok_p:
-                bubble.finish(format_user_error("تعذر تحديث الوصف في SimpleX", RuntimeError(err_p)))
-                react_msg(target, item_id, "⏳", add=False)
-                return True
-            cfg["bot_bio"] = rest
-            save_config(cfg)
-            bubble.finish(f"🎉 *تم تحديث وصف الوكيل بنجاح!*\n• 📝 *الوصف الجديد:* {rest}")
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅", add=True)
-            return True
-
-        if cmd in ("/rephoto", "/avatar"):
-            if image_bytes is not None or inline_data_url is not None:
-                react_msg(target, item_id, "⏳", add=True)
-                bubble = LiveBubble(target, header="⏳ *جارٍ تحديث صورة الوكيل...*")
-                bubble.start("تجهيز الصورة وتحديث ملف SimpleX Chat...")
-                try:
-                    avatar_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url, max_bytes=AVATAR_MAX_BYTES)
-                    ok_p, err_p = update_simplex_profile(avatar_data_url=avatar_url)
-                    if not ok_p:
-                        raise RuntimeError(err_p)
-                    cfg["bot_avatar"] = avatar_url
-                    save_config(cfg)
-                    bubble.finish("🤩 *تم تحديث صورة الوكيل في SimpleX Chat بنجاح!* ✨")
-                    react_msg(target, item_id, "⏳", add=False)
-                    react_msg(target, item_id, "🤩", add=True)
-                except Exception as e:
-                    bubble.finish(format_user_error("تعذر تحديث الصورة", e))
-                    react_msg(target, item_id, "⏳", add=False)
-            else:
-                interactive_state[target] = {"mode": "awaiting_avatar"}
-                send_text_msg(target, "🖼️ *أرسل الآن الصورة التي تريد تعيينها للوكيل!* (أو أرسل `/cancel` للإلغاء)", live=False)
-            return True
-
-        if cmd == "/mood":
-            m_map = {"مرح": "joyful", "1": "joyful", "joyful": "joyful",
-                     "محترف": "pro", "2": "pro", "pro": "pro",
-                     "تقني": "tech", "3": "tech", "tech": "tech"}
-            if not rest:
-                send_text_msg(
-                    target,
-                    f"🎭 *اختر أسلوب المحادثة الحالي* (`{cfg.get('personality', 'joyful')}`):\n"
-                    "• `/mood مرح` — حيوي ومبهج ومليء بالتفاعلات 🌟\n"
-                    "• `/mood محترف` — تنفيذي ومباشر ومركز 💼\n"
-                    "• `/mood تقني` — هندسي وعملي بالأمثلة 🧠",
-                    live=False,
-                )
-                return True
-            chosen = m_map.get(rest.lower())
-            if chosen:
-                cfg["personality"] = chosen
-                save_config(cfg)
-                send_text_msg(target, f"🎭 تم تغيير أسلوب المحادثة إلى: *{rest}* ✨", live=False)
-            else:
-                cfg["custom_system_prompt"] = rest
-                save_config(cfg)
-                send_text_msg(target, f"🎭 تم تخصيص أسلوب الوكيل حسب تعليماتك:\n_{rest}_ ✨", live=False)
-            return True
-
-        if cmd == "/providers":
-            if rest.lower() in ("reset", "clear", "horde"):
-                cfg["active_provider"] = None
-                save_config(cfg)
-                send_text_msg(target, "🔄 تم الرجوع إلى المحرك الافتراضي الاحتياطي (Ai H - Gemma 4).", live=False)
-                return True
-            saved = cfg.get("saved_providers") or []
-            if rest.isdigit():
-                idx = int(rest) - 1
-                if 0 <= idx < len(saved):
-                    cfg["active_provider"] = saved[idx]
-                    save_config(cfg)
-                    send_text_msg(target, f"✅ تم التبديل إلى المزود: `{saved[idx]['name']}` 🚀", live=False)
-                else:
-                    send_text_msg(target, "⚠️ رقم المزود غير موجود في القائمة.", live=False)
-                return True
-            act = cfg.get("active_provider")
-            lines = [f"🔌 *المزود النشط حالياً:* `{act['name'] if act else 'Ai H (Gemma 4 - الافتراضي)'}`"]
-            if saved:
-                lines.append("\n*المزودات المحفوظة:*")
-                for idx, p in enumerate(saved, 1):
-                    lines.append(f"{idx}. `{p['name']}` — `{p['type']}`")
-                lines.append("\n_(أرسل `/providers <الرقم>` للتبديل أو `/providers reset` للعودة إلى Ai H)_")
+    if cmd == "/role":
+        if not rest:
+            cur = cfg.get("role_mode", "auto")
+            lines = [f"🎭 *وضع التخصص والصلاحيات الحالي:* `{cur}`\n"]
+            lines.append("• `/role auto` — تكيّف ذكي تلقائي حسب طلبك ✨")
+            for rk, rv in ROLE_PROFILES.items():
+                lines.append(f"• `/role {rk}` — {rv['label']}")
             send_text_msg(target, "\n".join(lines), live=False)
             return True
+        rk = rest.lower()
+        if rk in ("auto", "dev", "designer", "marketer", "general"):
+            cfg["role_mode"] = rk
+            save_config(cfg)
+            lbl = "تلقائي ذكي" if rk == "auto" else ROLE_PROFILES[rk]["label"]
+            send_text_msg(target, f"✅ تم ضبط التخصص إلى: *{lbl}* 🚀", live=False)
+        else:
+            send_text_msg(target, "⚠️ القيم المتاحة: `auto`, `dev`, `designer`, `marketer`, `general`", live=False)
+        return True
 
-        if cmd == "/status":
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ فحص حالة الوكيل...*")
-            bubble.start("فحص حالة الأمان والنماذج الاحتياطية...")
-            t0 = time.time()
-            models = fetch_ai_text_models(force=True)
-            ms = int((time.time() - t0) * 1000)
-            st = load_agent_state()
-            act = cfg.get("active_provider")
-            ub_cnt = len(glob.glob(os.path.join(BACKUP_DIR, "user_backup_*.tar.gz")))
-            sys_ok = "موجودة ✅" if os.path.isfile(SYSTEM_BACKUP) else "غير موجودة ⚠️"
-            lock_str = f"مقفل على المالك (@{st.get('owner_contact_id')}) 🔒" if st.get("owner_contact_id") else "بانتظار الربط"
-            addr_str = "محذوف نهائياً ✅" if st.get("address_deleted") else "قيد التحقق"
-            bubble.finish(
-                f"📊 *حالة {cfg.get('bot_name', DEFAULT_BOT_NAME)}*\n"
-                f"• 🔐 *الأمان:* {lock_str} | رابط الدعوة: {addr_str}\n"
-                f"• 🤖 *المزود الأساسي:* `{act['name'] if act else 'Ai H (Gemma 4)'}`\n"
-                f"• 🛡️ *الاحتياطي:* `Ai H` ({len(models)} نموذج نشط | {ms} ms)\n"
-                f"• 🎭 *الأسلوب:* `{cfg.get('personality', 'joyful')}`\n"
-                f"• 💾 *النسخ الاحتياطية:* نسخة النظام ({sys_ok}) | نسخ المستخدم (`{ub_cnt}`)"
-            )
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅", add=True)
-            return True
-
-        if cmd == "/mymodel":
-            act = cfg.get("active_provider")
-            if act:
-                mname = act.get("model") or act.get("name") or "غير محدد"
-                ptype = (act.get("type") or "custom").upper()
-                msg_m = (
-                    f"🤖 *النموذج المستخدم حالياً:*\n"
-                    f"• *النموذج:* `{mname}`\n"
-                    f"• *البوابة:* `{ptype}` ({act.get('name', '')})\n"
-                    f"💡 _للتبديل استخدم `/model <اسم_النموذج>` أو `/models` لعرض القائمة._"
-                )
+    if cmd == "/skills":
+        if not rest:
+            sks = load_custom_skills()
+            if not sks:
+                send_text_msg(target, "🧩 لا توجد مهارات مخصصة بعد.\nلإضافة مهارة خفيفة أرسل:\n`/skills add <اسم> | <التعليمات>`", live=False)
             else:
-                msg_m = (
-                    "🤖 *النموذج المستخدم حالياً:* `Ai H (Gemma 4 - الافتراضي)`\n"
-                    "💡 _لإضافة نموذج استخدم `/add` أو `/models` لعرض المتاح._"
-                )
-            send_text_msg(target, msg_m, live=False)
+                lines = [f"🧩 *المهارات المخصصة ({len(sks)}):*"]
+                for s in sks:
+                    lines.append(f"• `{s['name']}` — {s['content'][:80]}...")
+                lines.append("\n_(للإضافة: `/skills add اسم | تعليمات` | للحذف: `/skills del اسم`)_")
+                send_long_reply(target, "\n".join(lines))
             return True
-
-        if cmd == "/model":
-            saved = cfg.get("saved_providers") or []
-            act = cfg.get("active_provider")
-            if not rest:
-                cur_m = (act.get("model") or act.get("name")) if act else "Ai H (Gemma 4 - الافتراضي)"
-                send_text_msg(
-                    target,
-                    f"🤖 *النموذج الحالي:* `{cur_m}`\n"
-                    "أرسل `/model <اسم_النموذج>` للتبديل، أو `/model default` للعودة إلى Ai H، أو `/models` لعرض القائمة.",
-                    live=False,
-                )
-                return True
-            q = rest.strip()
-            ql = q.lower()
-            if ql in ("default", "reset", "aih", "ai h", "horde", "gemma4"):
-                cfg["active_provider"] = None
-                save_config(cfg)
-                send_text_msg(target, "✅ تم التبديل إلى المحرك الافتراضي: `Ai H (Gemma 4)`", live=False)
-                return True
-            matched = None
-            if q.isdigit():
-                idx = int(q) - 1
-                if 0 <= idx < len(saved):
-                    matched = saved[idx]
-            if not matched:
-                for p in saved:
-                    pm = (p.get("model") or "").lower()
-                    pn = (p.get("name") or "").lower()
-                    if ql == pm or ql == pn:
-                        matched = p
-                        break
-            if not matched:
-                for p in saved:
-                    pm = (p.get("model") or "").lower()
-                    pn = (p.get("name") or "").lower()
-                    if ql in pm or ql in pn:
-                        matched = p
-                        break
-            if matched:
-                cfg["active_provider"] = matched
-                save_config(cfg)
-                send_text_msg(target, f"✅ تم التبديل إلى النموذج: `{matched.get('model') or matched.get('name')}`", live=False)
-                return True
-            if act and act.get("api_key"):
-                new_prov = dict(act)
-                new_prov["model"] = q
-                new_prov["name"] = f"{(new_prov.get('type') or 'custom').upper()} ({q})"
-                cfg["active_provider"] = new_prov
-                saved = [p for p in saved if p.get("name") != new_prov["name"]]
-                saved.insert(0, new_prov)
-                cfg["saved_providers"] = saved[:30]
-                save_config(cfg)
-                send_text_msg(target, f"✅ تم التبديل وحفظ النموذج الجديد على نفس البوابة: `{q}`", live=False)
-                return True
-            send_text_msg(target, f"⚠️ لم يتم العثور على النموذج `{q}` في قائمتك. أضفه عبر `/add` أو اعرض القائمة عبر `/models`.", live=False)
+        if rest.lower().startswith("add ") and "|" in rest:
+            sname, scont = [x.strip() for x in rest[4:].split("|", 1)]
+            sname = re.sub(r"[^a-zA-Z0-9_-]", "_", sname)
+            os.makedirs(SKILLS_DIR, exist_ok=True)
+            with open(os.path.join(SKILLS_DIR, f"{sname}.md"), "w", encoding="utf-8") as f:
+                f.write(scont)
+            send_text_msg(target, f"✅ تم حفظ المهارة `{sname}` بنجاح! ستعمل تلقائياً دون تضخيم الوكيل.", live=False)
             return True
-
-        if cmd == "/update":
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ تحديث الوكيل من GitHub...*")
-            bubble.start("تنزيل أحدث نسخة من SimpleXAgent.sh...")
-            upd_url = "https://raw.githubusercontent.com/M-Z-Developer/SimpleX-Agent/main/SimpleXAgent.sh"
-            tmp_dl = SCRIPT_PATH + ".update.tmp"
-            try:
-                if shutil.which("curl"):
-                    dl_cmd = ["curl", "-fsSL", "-o", tmp_dl, upd_url]
-                elif shutil.which("wget"):
-                    dl_cmd = ["wget", "-qO", tmp_dl, upd_url]
-                else:
-                    raise RuntimeError("يرجى تثبيت curl أو wget أولاً.")
-                p_dl = subprocess.run(dl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-                if p_dl.returncode != 0 or not os.path.isfile(tmp_dl) or os.path.getsize(tmp_dl) < 1000:
-                    err_s = p_dl.stderr.decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"فشل التنزيل من GitHub: {err_s or 'ملف غير مكتمل'}")
-                p_chk = subprocess.run(["bash", "-n", tmp_dl], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-                if p_chk.returncode != 0:
-                    raise RuntimeError(f"الملف المنزّل يحتوي على خطأ صياغة: {p_chk.stderr.decode('utf-8', errors='replace')[:200]}")
-                os.chmod(tmp_dl, 0o755)
-                os.replace(tmp_dl, SCRIPT_PATH)
-                bubble.push_step("تم التنزيل والتحقق بنجاح — جدولة إعادة التشغيل بالخلفية...")
-                bubble.finish(
-                    "✅ *تم تنزيل التحديث من GitHub!*\n"
-                    "🔄 _جارٍ إعادة التشغيل الآن... سأخبرك فور عودة الاتصال._"
-                )
-                save_pending_restart_notify(target, bubble.msg_id, kind="update")
-                react_msg(target, item_id, "⏳", add=False)
-                react_msg(target, item_id, "🎉", add=True)
-                schedule_background_restart(f"bash {shlex.quote(SCRIPT_PATH)} restart")
-            except Exception as e:
-                if os.path.exists(tmp_dl):
-                    try: os.unlink(tmp_dl)
-                    except Exception: pass
-                bubble.finish(format_user_error("فشل التحديث من GitHub", e))
-                react_msg(target, item_id, "⏳", add=False)
-                react_msg(target, item_id, "😢", add=True)
+        if rest.lower().startswith("del "):
+            sname = re.sub(r"[^a-zA-Z0-9_-]", "_", rest[4:].strip())
+            fp = os.path.join(SKILLS_DIR, f"{sname}.md")
+            if os.path.isfile(fp):
+                os.unlink(fp)
+                send_text_msg(target, f"🗑️ تم حذف المهارة `{sname}`.", live=False)
+            else:
+                send_text_msg(target, f"⚠️ المهارة `{sname}` غير موجودة.", live=False)
             return True
+        send_text_msg(target, "⚠️ استخدم `/skills add اسم | تعليمات` أو `/skills del اسم`.", live=False)
+        return True
 
-        if cmd == "/models":
-            react_msg(target, item_id, "⏳", add=True)
-            bubble = LiveBubble(target, header="⏳ *جارٍ جلب قائمة النماذج...*")
-            bubble.start("تجهيز نماذجك المضافة والاستعلام عن نماذج Ai H...")
-            saved = cfg.get("saved_providers") or []
-            act = cfg.get("active_provider")
-            act_name = act.get("name") if act else ""
-            lines = []
-            if saved:
-                lines.append(f"⭐ *النماذج المضافة ({len(saved)}):*")
-                for idx, p in enumerate(saved, 1):
-                    mark = "✅ " if p.get("name") == act_name else "• "
-                    m_disp = p.get("model") or p.get("name")
-                    lines.append(f"{idx}. {mark}`{m_disp}` ({p.get('type', 'custom').upper()})")
-                lines.append("💡 _استخدم `/model <الاسم>` للتبديل بينها._\n")
-            models = fetch_ai_text_models(force=True)
-            vnames, _ = fetch_openai_models(force=True)
-            if models:
-                models_sorted = sorted(
-                    models,
-                    key=lambda m: (
-                        float(m["eta"]) if isinstance(m.get("eta"), (int, float)) else float("inf"),
-                        -(m.get("count") or 0),
-                        m["name"],
-                    ),
-                )
-                lines.append(f"🤖 *نماذج Gemma 4 الاحتياطية المتاحة ({len(models_sorted)}):*")
-                for idx, m in enumerate(models_sorted[:15], 1):
-                    n = m["name"]
-                    eye = "👁️ " if n in vnames else "💬 "
-                    eta = f"~{m['eta']}ث" if isinstance(m.get("eta"), (int, float)) else "—"
-                    cnt = m.get("count") or 0
-                    lines.append(f"{idx}. {eye}`{short_name(n)}` (عمال: `{cnt}` | انتظار: `{eta}`)")
-            elif not saved:
-                lines.append("⚠️ لا توجد نماذج مضافة أو نشطة في الطابور حالياً.")
-            bubble.finish("\n".join(lines))
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅", add=True)
+    if cmd == "/remember":
+        if not rest:
+            mem = load_user_memory()
+            facts = mem.get("facts") or []
+            if not facts:
+                send_text_msg(target, "🧠 الذاكرة الدائمة فارغة. أرسل `/remember <حقيقة أو تفضيل>` لحفظها.", live=False)
+            else:
+                send_long_reply(target, "🧠 *الذاكرة الدائمة:*\n" + "\n".join(f"{i}. {f}" for i, f in enumerate(facts, 1)))
             return True
-
-        if cmd in ("/improve", "/evolve"):
-            if not rest:
-                send_text_msg(target, "🧩 اكتب التطوير الذي تريده مباشرة، مثل:\n`/improve أضف أداة البحث في الويب`", live=False)
-                return True
-            handle_self_improve(target, item_id, rest)
+        if rest.lower() in ("clear", "reset"):
+            save_user_memory({"facts": [], "prefs": {}})
+            send_text_msg(target, "🧹 تم مسح الذاكرة الدائمة.", live=False)
             return True
+        add_memory_fact(rest)
+        send_text_msg(target, f"🧠 تم الحفظ في الذاكرة الدائمة: _{rest}_", live=False)
+        return True
 
-        return False
+    if cmd == "/jobs":
+        if rest.lower().startswith("stop "):
+            send_text_msg(target, stop_background_job(rest[5:].strip()), live=False)
+            return True
+        send_long_reply(target, get_background_job_status(rest or None))
+        return True
 
-    def get_history_copy(target):
+    if cmd == "/usage":
+        if not os.path.isfile(USAGE_FILE):
+            send_text_msg(target, "📊 لا توجد إحصائيات استهلاك مسجلة بعد.", live=False)
+            return True
+        with open(USAGE_FILE, "r", encoding="utf-8") as f:
+            stats = json.load(f)
+        lines = ["📊 *إحصائيات الاستهلاك وزمن الاستجابة:*\n"]
+        for pname, d in stats.items():
+            avg_ms = int(d["total_ms"] / max(1, d["calls"]))
+            lines.append(f"• `{pname}`: طلبات `{d['calls']}` | أخطاء `{d['errors']}` | متوسط `{avg_ms} ms` | إدخال `~{d['in_chars']//4}` توكن | إخراج `~{d['out_chars']//4}` توكن")
+        send_long_reply(target, "\n".join(lines))
+        return True
+
+    if cmd in ("/send", "/sendfile", "/getfile"):
+        if not rest:
+            send_text_msg(target, "📤 أرسل مسار الملف هكذا:\n`/send /path/to/file.pdf`\nأو مع وصف:\n`/send report.zip | نسخة المشروع النهائية`", live=False)
+            return True
+        fpath_arg, cap_arg = [x.strip() for x in rest.split("|", 1)] if "|" in rest else (rest.strip(), "")
+        react_msg(target, item_id, "⏳", add=True)
+        bubble = LiveBubble(target, header="📤 *جارٍ إرسال الملف...*")
+        bubble.start(f"تجهيز وإرسال: `{os.path.basename(fpath_arg)}`")
+        ok_s, msg_s = send_file_msg(target, fpath_arg, caption=cap_arg)
+        bubble.finish(f"{'✅' if ok_s else '❌'} {msg_s}")
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "✅" if ok_s else "😢", add=True)
+        return True
+
+    if cmd == "/files":
+        lines = [f"📂 *مجلد المشاريع:* `{PROJECTS_DIR}`", f"📁 *مجلد SimpleX:* `{FILES_DIR}`\n"]
+        found = []
+        for d in (PROJECTS_DIR, FILES_DIR):
+            if os.path.isdir(d):
+                for fn in os.listdir(d):
+                    fp = os.path.join(d, fn)
+                    if os.path.isfile(fp):
+                        found.append((os.path.getmtime(fp), fn, os.path.getsize(fp), fp))
+        found.sort(reverse=True)
+        if not found:
+            lines.append("_(لا توجد ملفات محفوظة حالياً.)_")
+        else:
+            lines.append(f"*أحدث الملفات ({min(len(found), 20)} من {len(found)}):*")
+            for _, fn, sz, fp in found[:20]:
+                lines.append(f"• `{fn}` ({human_size(sz)}) — `{fp}`")
+        send_long_reply(target, "\n".join(lines))
+        return True
+
+    if cmd == "/sysinfo":
+        react_msg(target, item_id, "⏳", add=True)
+        send_long_reply(target, collect_device_info())
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "✅", add=True)
+        return True
+
+    if cmd == "/exec":
+        if not rest:
+            send_text_msg(target, "💻 أرسل الأمر بعد `/exec`، مثال:\n`/exec uname -a && df -h`", live=False)
+            return True
+        react_msg(target, item_id, "⏳", add=True)
+        bubble = LiveBubble(target, header="⏳ *جارٍ تنفيذ أمر النظام...*")
+        bubble.start(f"تشغيل: `{rest[:60]}`")
+        cur_cwd = get_target_cwd(target)
+        ok_run, out, new_cwd = execute_shell_with_cwd(rest, timeout=60, cwd=cur_cwd)
+        if new_cwd: chat_cwds[target] = new_cwd
+        if not ok_run and out.startswith("BLOCKED_DANGEROUS:"):
+            reason = out.split(":", 1)[1]
+            code = str(random.randint(1000, 9999))
+            pending_confirmations[target] = {"code": code, "type": "exec_cmd", "expires": time.time() + 120, "payload": rest}
+            react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🛡️", add=True)
+            bubble.finish(f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n• *الأمر:* `{rest}`\n• *السبب:* {reason}\n\nللتنفيذ أرسل: `{code}`\nللإلغاء: `/cancel`")
+            return True
+        bubble.finish(f"{'✅' if ok_run else '⚠️'} *نتيجة الأمر* (`{rest[:50]}`):\n```\n{out}\n```")
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "✅" if ok_run else "⚠️", add=True)
+        return True
+
+    if cmd == "/cancel":
+        interactive_state.pop(target, None)
+        pending_confirmations.pop(target, None)
+        send_text_msg(target, "👌 تم إلغاء الإجراء المعلق.", live=False)
+        return True
+
+    if cmd in ("/new", "/clear", "/reset"):
         with history_lock:
-            return list(chat_histories.get(target) or [])
+            chat_histories.pop(target, None)
+            chat_summaries.pop(target, None)
+        chat_cwds.pop(target, None)
+        save_histories()
+        send_text_msg(target, "🧹 *تم مسح ذاكرة المحادثة بنجاح!* ✨", live=False)
+        return True
 
-    def update_compact_summary(target, dropped_msgs, file_note=""):
+    if cmd == "/add":
+        if not rest:
+            interactive_state[target] = {"mode": "add_wizard", "step": "choose", "data": {}}
+            send_text_msg(target, "🔌 *إضافة مزود ذكاء اصطناعي جديد*\n\nأرسل كود `curl` مباشرة، أو اختر الرقم:\n1️⃣ OpenAI\n2️⃣ Anthropic (Claude)\n3️⃣ Google Gemini\n4️⃣ Custom\n\n_(أو `/cancel` للإلغاء)_", live=False)
+            return True
+        if "curl " in rest.lower() or rest.lower().startswith("curl"):
+            try: test_and_save_provider(target, item_id, parse_curl_command(rest))
+            except Exception as e: send_text_msg(target, format_user_error("تعذر قبول كود curl", e), live=False)
+            return True
+        args = rest.split()
+        if len(args) >= 3:
+            ptype = args[0].lower()
+            if ptype not in ("openai", "anthropic", "gemini", "custom"):
+                send_text_msg(target, "⚠️ استخدم: `openai` أو `anthropic` أو `gemini` أو `custom`.", live=False)
+                return True
+            ep, key = args[1], args[2]
+            model = args[3] if len(args) > 3 else {"openai": "gpt-4o-mini", "anthropic": "claude-3-5-sonnet-latest", "gemini": "gemini-2.5-flash"}.get(ptype, "default")
+            test_and_save_provider(target, item_id, {"type": ptype, "name": f"{ptype.upper()} ({model})", "endpoint": ep, "api_key": key, "model": model, "headers": {}})
+            return True
+        send_text_msg(target, "⚠️ الصيغة: `/add <type> <endpoint> <apikey> [model]` أو أرسل `/add` للمعالج التفاعلي.", live=False)
+        return True
+
+    if cmd == "/backup":
+        react_msg(target, item_id, "⏳", add=True)
+        bubble = LiveBubble(target, header="⏳ *جارٍ النسخ الاحتياطي...*")
+        bubble.start("ضغط الإعدادات والكود وقواعد البيانات محلياً...")
+        try:
+            bpath, sz_kb, removed = perform_user_backup()
+            bubble.finish(f"✅ *تم إنشاء النسخة الاحتياطية!*\n• 📁 `{os.path.basename(bpath)}` (`{sz_kb} KB`) | 🧹 محذوف قديم: `{removed}`")
+            react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🎉", add=True)
+        except Exception as e:
+            bubble.finish(format_user_error("فشل النسخ الاحتياطي", e))
+            react_msg(target, item_id, "⏳", add=False)
+        return True
+
+    if cmd in ("/restore", "/restoresys"):
+        is_sys = (cmd == "/restoresys")
+        react_msg(target, item_id, "⏳", add=True)
+        bubble = LiveBubble(target, header="⏳ *جارٍ الاستعادة الآمنة...*")
+        bubble.start("فك الأرشيف وتجهيز الاستعادة...")
+        try:
+            kind, has_db = perform_restore(force_system=is_sys)
+            bubble.finish(f"✅ *تمت الاستعادة من:* `{kind}`\n🔄 _إعادة تشغيل الوكيل والمحرك بأمان الآن..._")
+            save_pending_restart_notify(target, bubble.msg_id, kind=("restoresys" if is_sys else "restore"))
+            react_msg(target, item_id, "⏳", add=False)
+            if has_db:
+                schedule_background_restart(f"bash {shlex.quote(SCRIPT_PATH)} restart")
+            else:
+                time.sleep(0.8)
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+        except Exception as e:
+            bubble.finish(format_user_error("فشلت الاستعادة", e))
+            react_msg(target, item_id, "⏳", add=False)
+        return True
+
+    if cmd == "/rename":
+        if not rest:
+            send_text_msg(target, "✏️ `/rename اسم_جديد | وصف_اختياري`", live=False)
+            return True
+        new_name, new_bio = [x.strip() for x in rest.split("|", 1)] if "|" in rest else (rest.strip(), None)
+        ok_p, err_p = update_simplex_profile(display_name=new_name, bio=new_bio)
+        if not ok_p:
+            send_text_msg(target, format_user_error("تعذر التحديث", RuntimeError(err_p)), live=False)
+            return True
+        cfg["bot_name"] = new_name
+        if new_bio is not None: cfg["bot_bio"] = new_bio
+        save_config(cfg)
+        send_text_msg(target, f"🎉 تم تغيير الاسم إلى *{new_name}*", live=False)
+        return True
+
+    if cmd in ("/rebio", "/bio", "/desc", "/setbio"):
+        if not rest:
+            interactive_state[target] = {"mode": "awaiting_bio"}
+            send_text_msg(target, "📝 أرسل الآن **الوصف الجديد** للوكيل (أو `/cancel`):", live=False)
+            return True
+        ok_p, err_p = update_simplex_profile(bio=rest)
+        if ok_p:
+            cfg["bot_bio"] = rest; save_config(cfg)
+            send_text_msg(target, f"🎉 تم تحديث الوصف إلى: {rest}", live=False)
+        else:
+            send_text_msg(target, format_user_error("تعذر تحديث الوصف", RuntimeError(err_p)), live=False)
+        return True
+
+    if cmd in ("/rephoto", "/avatar"):
+        if image_bytes is not None or inline_data_url is not None:
+            try:
+                avatar_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url, max_bytes=AVATAR_MAX_BYTES)
+                ok_p, err_p = update_simplex_profile(avatar_data_url=avatar_url)
+                if not ok_p: raise RuntimeError(err_p)
+                cfg["bot_avatar"] = avatar_url; save_config(cfg)
+                send_text_msg(target, "🤩 تم تحديث صورة الوكيل بنجاح!", live=False)
+            except Exception as e:
+                send_text_msg(target, format_user_error("تعذر تحديث الصورة", e), live=False)
+        else:
+            interactive_state[target] = {"mode": "awaiting_avatar"}
+            send_text_msg(target, "🖼️ أرسل الآن الصورة لتعيينها للوكيل (أو `/cancel`):", live=False)
+        return True
+
+    if cmd == "/mood":
+        m_map = {"مرح": "joyful", "1": "joyful", "joyful": "joyful", "محترف": "pro", "2": "pro", "pro": "pro", "تقني": "tech", "3": "tech", "tech": "tech"}
+        if not rest:
+            send_text_msg(target, f"🎭 الأسلوب الحالي: `{cfg.get('personality', 'joyful')}`\n• `/mood مرح` | `/mood محترف` | `/mood تقني`", live=False)
+            return True
+        chosen = m_map.get(rest.lower())
+        if chosen: cfg["personality"] = chosen
+        else: cfg["custom_system_prompt"] = rest
+        save_config(cfg)
+        send_text_msg(target, f"🎭 تم تحديث الأسلوب: *{rest}* ✨", live=False)
+        return True
+
+    if cmd == "/providers":
+        if rest.lower() in ("reset", "clear", "horde"):
+            cfg["active_provider"] = None; save_config(cfg)
+            send_text_msg(target, "🔄 تم الرجوع إلى Ai H (Gemma 4).", live=False)
+            return True
+        saved = cfg.get("saved_providers") or []
+        if rest.isdigit():
+            idx = int(rest) - 1
+            if 0 <= idx < len(saved):
+                cfg["active_provider"] = saved[idx]; save_config(cfg)
+                send_text_msg(target, f"✅ تم التبديل إلى: `{saved[idx]['name']}`", live=False)
+            else:
+                send_text_msg(target, "⚠️ رقم المزود غير موجود.", live=False)
+            return True
+        act = cfg.get("active_provider")
+        lines = [f"🔌 *المزود النشط:* `{act['name'] if act else 'Ai H (Gemma 4)'}`"]
+        for idx, p in enumerate(saved, 1):
+            lines.append(f"{idx}. `{p['name']}` — `{p['type']}`")
+        send_text_msg(target, "\n".join(lines), live=False)
+        return True
+
+    if cmd == "/status":
+        models = fetch_ai_text_models(force=True)
+        st = load_agent_state()
+        act = cfg.get("active_provider")
+        send_text_msg(
+            target,
+            f"📊 *حالة {cfg.get('bot_name', DEFAULT_BOT_NAME)}*\n"
+            f"• 🔐 المالك: `@{st.get('owner_contact_id')}` | رابط الدعوة: {'محذوف ✅' if st.get('address_deleted') else 'قيد التحقق'}\n"
+            f"• 🤖 المزود: `{act['name'] if act else 'Ai H (Gemma 4)'}` | احتياطي: `{len(models)}` نموذج\n"
+            f"• 🎭 الدور: `{cfg.get('role_mode', 'auto')}` | الأسلوب: `{cfg.get('personality', 'joyful')}`",
+            live=False,
+        )
+        return True
+
+    if cmd == "/mymodel":
+        act = cfg.get("active_provider")
+        send_text_msg(target, f"🤖 *النموذج الحالي:* `{(act.get('model') or act.get('name')) if act else 'Ai H (Gemma 4)'}`", live=False)
+        return True
+
+    if cmd == "/model":
+        saved = cfg.get("saved_providers") or []
+        act = cfg.get("active_provider")
+        if not rest:
+            send_text_msg(target, "أرسل `/model <الاسم>` أو `/model default`.", live=False)
+            return True
+        ql = rest.lower()
+        if ql in ("default", "reset", "aih", "horde", "gemma4"):
+            cfg["active_provider"] = None; save_config(cfg)
+            send_text_msg(target, "✅ تم التبديل إلى `Ai H (Gemma 4)`", live=False)
+            return True
+        matched = next((p for p in saved if ql in (p.get("model") or "").lower() or ql in (p.get("name") or "").lower()), None)
+        if matched:
+            cfg["active_provider"] = matched; save_config(cfg)
+            send_text_msg(target, f"✅ تم التبديل إلى: `{matched.get('model') or matched.get('name')}`", live=False)
+            return True
+        if act and act.get("api_key"):
+            np = dict(act); np["model"] = rest; np["name"] = f"{(np.get('type') or 'custom').upper()} ({rest})"
+            cfg["active_provider"] = np; save_config(cfg)
+            send_text_msg(target, f"✅ تم التبديل إلى: `{rest}`", live=False)
+            return True
+        send_text_msg(target, f"⚠️ لم يتم العثور على `{rest}`. استخدم `/add` أو `/models`.", live=False)
+        return True
+
+    if cmd == "/models":
+        saved = cfg.get("saved_providers") or []
+        models = fetch_ai_text_models(force=True)
+        lines = []
+        if saved:
+            lines.append("⭐ *النماذج المضافة:*")
+            for idx, p in enumerate(saved, 1):
+                lines.append(f"{idx}. `{p.get('model') or p.get('name')}` ({p.get('type', 'custom').upper()})")
+        if models:
+            lines.append(f"\n🤖 *نماذج Ai H المتاحة ({len(models)}):*")
+            for idx, m in enumerate(models[:12], 1):
+                lines.append(f"{idx}. `{short_name(m['name'])}` (عمال: `{m.get('count', 0)}`)")
+        send_long_reply(target, "\n".join(lines) or "لا توجد نماذج متاحة حالياً.")
+        return True
+
+    if cmd == "/update":
+        react_msg(target, item_id, "⏳", add=True)
+        bubble = LiveBubble(target, header="⏳ *جارٍ التحديث من GitHub...*")
+        bubble.start("تنزيل النسخة الأحدث...")
+        upd_url = "https://raw.githubusercontent.com/M-Z-Developer/SimpleX-Agent/main/SimpleXAgent.sh"
+        tmp_dl = SCRIPT_PATH + ".update.tmp"
+        try:
+            dl_cmd = ["curl", "-fsSL", "-o", tmp_dl, upd_url] if shutil.which("curl") else ["wget", "-qO", tmp_dl, upd_url]
+            p_dl = subprocess.run(dl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            if p_dl.returncode != 0 or not os.path.isfile(tmp_dl) or os.path.getsize(tmp_dl) < 1000:
+                raise RuntimeError("فشل التنزيل من GitHub")
+            p_chk = subprocess.run(["bash", "-n", tmp_dl], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+            if p_chk.returncode != 0:
+                raise RuntimeError("خطأ صياغة في الملف المنزّل")
+            os.chmod(tmp_dl, 0o755)
+            os.replace(tmp_dl, SCRIPT_PATH)
+            if os.path.exists(SELF_IMPROVED_FLAG):
+                os.unlink(SELF_IMPROVED_FLAG)
+            bubble.finish("✅ *تم التحديث!*\n🔄 _جارٍ إعادة التشغيل الآن..._")
+            save_pending_restart_notify(target, bubble.msg_id, kind="update")
+            react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🎉", add=True)
+            schedule_background_restart(f"bash {shlex.quote(SCRIPT_PATH)} restart")
+        except Exception as e:
+            if os.path.exists(tmp_dl):
+                try: os.unlink(tmp_dl)
+                except Exception: pass
+            bubble.finish(format_user_error("فشل التحديث من GitHub", e))
+            react_msg(target, item_id, "⏳", add=False)
+        return True
+
+    if cmd in ("/improve", "/evolve"):
+        if not rest:
+            send_text_msg(target, "🧩 اكتب التطوير المطلوب: `/improve أضف ميزة كذا`", live=False)
+            return True
+        handle_self_improve(target, item_id, rest)
+        return True
+
+    return False
+
+def get_history_copy(target):
+    with history_lock:
+        return list(chat_histories.get(target) or [])
+
+def update_compact_summary(target, dropped_msgs, file_note=""):
+    with history_lock:
         prev = chat_summaries.get(target) or ""
         notes = [prev] if prev else []
         for dm in dropped_msgs:
             role_tag = "مستخدم" if dm.get("role") == "user" else "وكيل"
-            snippet = re.sub(r"\s+", " ", str(dm.get("content") or "")).strip()[:120]
+            snippet = re.sub(r"\s+", " ", str(dm.get("content") or "")).strip()[:140]
             if snippet:
                 notes.append(f"{role_tag}: {snippet}")
         if file_note:
@@ -3371,524 +3768,442 @@ def main():
             joined = joined[-SUMMARY_MAX_CHARS:]
         chat_summaries[target] = joined
 
-    def append_history(target, user_text, assistant_text, had_image=False, file_note=""):
-        if file_note:
-            u_txt = f"[{file_note}] {user_text}".strip()
-        elif had_image:
-            u_txt = f"[صورة] {user_text}".strip()
+def append_history(target, user_text, assistant_text, had_image=False, file_note=""):
+    u_txt = f"[{file_note}] {user_text}".strip() if file_note else (f"[صورة] {user_text}".strip() if had_image else user_text)
+    u_txt = u_txt or "[ملف]"
+    with history_lock:
+        hist = list(chat_histories.get(target) or [])
+        hist.append({"role": "user", "content": u_txt[:800]})
+        hist.append({"role": "assistant", "content": assistant_text[:1000]})
+        if len(hist) > MAX_HISTORY_MSGS:
+            dropped = hist[:-MAX_HISTORY_MSGS]
+            hist = hist[-MAX_HISTORY_MSGS:]
         else:
-            u_txt = user_text
-        u_txt = u_txt or "[ملف]"
-        with history_lock:
-            hist = list(chat_histories.get(target) or [])
-            hist.append({"role": "user", "content": u_txt[:600]})
-            hist.append({"role": "assistant", "content": assistant_text[:800]})
-            if len(hist) > MAX_HISTORY_MSGS:
-                dropped = hist[:-MAX_HISTORY_MSGS]
-                hist = hist[-MAX_HISTORY_MSGS:]
-                update_compact_summary(target, dropped, file_note=file_note)
-            elif file_note:
-                update_compact_summary(target, [], file_note=file_note)
-            chat_histories[target] = hist
-        save_histories()
+            dropped = []
+        chat_histories[target] = hist
+    if dropped or file_note:
+        update_compact_summary(target, dropped, file_note=file_note)
+    save_histories()
 
-    # ==================== معالجة المحادثة والذكاء الاصطناعي والأدوات ====================
-    def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False):
-        conf = pending_confirmations.get(target)
-        if conf and not bypass_danger:
-            if time.time() > conf["expires"]:
-                pending_confirmations.pop(target, None)
-            elif text.strip() in (conf["code"], f"تأكيد {conf['code']}"):
-                pending_confirmations.pop(target, None)
-                react_msg(target, item_id, "⏳", add=True)
-                if conf["type"] == "self_improve":
-                    bubble = LiveBubble(target, header="⏳ *تنفيذ التطوير المؤكد...*")
-                    bubble.start("تطبيق التعديل الجراحي...")
-                    try:
-                        apply_surgical_patches(__file__, conf["payload"]["patches"])
-                        bubble.finish(f"✅ *تم التنفيذ بنجاح!*\n{conf['payload']['explanation']}\n🔄 _إعادة التشغيل..._")
-                        react_msg(target, item_id, "⏳", add=False)
-                        time.sleep(0.8)
-                        os.execv(sys.executable, [sys.executable] + sys.argv)
-                    except Exception as e:
-                        bubble.finish(format_user_error("فشل التعديل بعد التأكيد", e))
-                        react_msg(target, item_id, "⏳", add=False)
-                elif conf["type"] == "exec_cmd":
-                    cmd_str = conf["payload"]
-                    cur_cwd = get_target_cwd(target)
-                    bubble = LiveBubble(target, header="⏳ *تنفيذ الأمر المؤكد...*")
-                    bubble.start(f"تشغيل: `{cmd_str}`")
-                    try:
-                        proc = subprocess.run(["bash", "-lc", cmd_str], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25, cwd=cur_cwd)
-                        out = proc.stdout.decode("utf-8", errors="replace").strip()
-                        err = proc.stderr.decode("utf-8", errors="replace").strip()
-                        res_txt = out or err or f"(انتهى برمز خروج: {proc.returncode})"
-                        bubble.finish(f"✅ *تم التنفيذ:*\n```\n{res_txt[:4000]}\n```")
-                    except Exception as e:
-                        bubble.finish(format_user_error("فشل التنفيذ", e))
+# ==================== محرك المعالجة والتفكير والأدوات المتعدد ====================
+def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False):
+    conf = pending_confirmations.get(target)
+    if conf and not bypass_danger:
+        if time.time() > conf["expires"]:
+            pending_confirmations.pop(target, None)
+        elif text.strip() in (conf["code"], f"تأكيد {conf['code']}"):
+            pending_confirmations.pop(target, None)
+            react_msg(target, item_id, "⏳", add=True)
+            if conf["type"] == "self_improve":
+                bubble = LiveBubble(target, header="⏳ *تنفيذ التطوير المؤكد...*")
+                bubble.start("تطبيق التعديل الجراحي...")
+                try:
+                    apply_surgical_patches(__file__, conf["payload"]["patches"])
+                    with open(SELF_IMPROVED_FLAG, "w", encoding="utf-8") as ff:
+                        ff.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+                    bubble.finish(f"✅ *تم التنفيذ بنجاح!*\n{conf['payload']['explanation']}\n🔄 _إعادة التشغيل..._")
+                    react_msg(target, item_id, "⏳", add=False); time.sleep(0.8)
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+                except Exception as e:
+                    bubble.finish(format_user_error("فشل التعديل بعد التأكيد", e))
                     react_msg(target, item_id, "⏳", add=False)
-                    react_msg(target, item_id, "✅", add=True)
-                elif conf["type"] == "dangerous_query":
-                    react_msg(target, item_id, "⏳", add=False)
-                    run_ai_job(target, item_id, conf["payload"], bypass_danger=True)
-                else:
-                    send_text_msg(target, "✅ تم تأكيد العملية بنجاح.", live=False)
-                    react_msg(target, item_id, "⏳", add=False)
-                return
-
-        has_img = (image_bytes is not None or inline_data_url is not None)
-        has_file = (attached_file is not None)
-
-        if not has_img and not has_file:
-            if DEVICE_INFO_INTENT_RE.match(text.strip()):
-                react_msg(target, item_id, "⏳", add=True)
-                bubble = LiveBubble(target, header="⏳ *جارٍ جمع معلومات جهازك...*")
-                bubble.start("فحص المعالج والذاكرة والتخزين والنظام...")
-                info_txt = collect_device_info()
-                bubble.finish(info_txt)
+            elif conf["type"] == "exec_cmd":
+                cmd_str = conf["payload"]
+                cur_cwd = get_target_cwd(target)
+                bubble = LiveBubble(target, header="⏳ *تنفيذ الأمر المؤكد...*")
+                bubble.start(f"تشغيل: `{cmd_str}`")
+                try:
+                    proc = subprocess.run(["bash", "-lc", cmd_str], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45, cwd=cur_cwd)
+                    res_txt = proc.stdout.decode("utf-8", errors="replace").strip() or proc.stderr.decode("utf-8", errors="replace").strip() or f"(رمز الخروج: {proc.returncode})"
+                    bubble.finish(f"✅ *تم التنفيذ:*\n```\n{res_txt[:4000]}\n```")
+                except Exception as e:
+                    bubble.finish(format_user_error("فشل التنفيذ", e))
+                react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "✅", add=True)
+            elif conf["type"] == "dangerous_query":
                 react_msg(target, item_id, "⏳", add=False)
-                react_msg(target, item_id, "✅", add=True)
-                return
+                run_ai_job(target, item_id, conf["payload"], bypass_danger=True)
+            return
 
-            m_exec = DIRECT_EXEC_INTENT_RE.match(text.strip())
-            if m_exec:
-                handle_bot_command(target, item_id, f"/exec {m_exec.group(1).strip()}")
-                return
+    has_img = (image_bytes is not None or inline_data_url is not None)
+    has_file = (attached_file is not None)
 
-            if not bypass_danger:
-                danger_reasons = check_dangerous_intent(text)
-                if danger_reasons:
+    if not has_img and not has_file:
+        if DEVICE_INFO_INTENT_RE.match(text.strip()):
+            react_msg(target, item_id, "⏳", add=True)
+            send_long_reply(target, collect_device_info())
+            react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "✅", add=True)
+            return
+        m_exec = DIRECT_EXEC_INTENT_RE.match(text.strip())
+        if m_exec:
+            handle_bot_command(target, item_id, f"/exec {m_exec.group(1).strip()}")
+            return
+        if not bypass_danger:
+            danger_reasons = check_dangerous_intent(text)
+            if danger_reasons:
+                code = str(random.randint(1000, 9999))
+                pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + 120, "payload": text}
+                react_msg(target, item_id, "🛡️", add=True)
+                send_text_msg(target, f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\nرصدتُ عملية حساسة: *{'، '.join(danger_reasons)}*.\nللتأكيد أرسل الرقم: `{code}`\nللإلغاء: `/cancel`", live=False)
+                return
+        if IMPROVE_INTENT_RE.search(text):
+            handle_self_improve(target, item_id, text)
+            return
+
+    cfg = load_config()
+    role = detect_intent_and_role(text, cfg, has_media=has_img, has_file=has_file, file_name=(attached_file["name"] if has_file else ""))
+    role_prof = ROLE_PROFILES.get(role, ROLE_PROFILES["general"])
+    summary_str = chat_summaries.get(target) or ""
+    cur_cwd = get_target_cwd(target)
+
+    react_msg(target, item_id, "⏳", add=True)
+    bubble = LiveBubble(target, header=f"⏳ *{role_prof['label']}*")
+    if has_img: bubble.start("استلام الصورة وتجهيزها...")
+    elif has_file: bubble.start(f"قراءة الملف `{attached_file['name']}`...")
+    else: bubble.start("تحليل الطلب...")
+
+    file_note = ""
+    try:
+        img_url = None
+        if has_img:
+            img_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url)
+            bubble.push_step("تحليل تفاصيل الصورة المرفقة...")
+
+        need_vision = bool(img_url)
+        history = get_history_copy(target)
+        if need_vision:
+            user_content = [{"type": "text", "text": text or "صف هذه الصورة باختصار ووضوح."}, {"type": "image_url", "image_url": {"url": img_url}}]
+        elif has_file:
+            fpath, fname = attached_file["path"], attached_file["name"]
+            file_note = f"ملف مرفق: {fname} ({fpath})"
+            preview = extract_file_preview(fpath, max_chars=5500)
+            user_content = f"{text or 'لخّص هذا الملف باختصار وأخبرني أنك جاهز للعمل عليه.'}\n\n[ملف مستلم]\n{preview}"
+        else:
+            user_content = text
+
+        ctx_msgs = []
+        if summary_str:
+            ctx_msgs.append({"role": "user", "content": f"[ملخص السياق السابق: {summary_str}]"})
+        ctx_msgs.extend(history)
+        ctx_msgs.append({"role": "user", "content": user_content})
+
+        work_messages = list(ctx_msgs)
+        fallback_notice = ""
+        final_reply = ""
+
+        for step_i in range(MAX_TOOL_STEPS):
+            reply, native_calls, _, fn = invoke_ai_unified(
+                work_messages, cfg,
+                bubble=bubble if step_i == 0 else None,
+                need_vision=need_vision,
+                max_tokens=2048,
+                allow_stream=(step_i == 0),
+                allowed_tools=role_prof["tools"],
+                role=role,
+            )
+            if fn:
+                fallback_notice = fn
+
+            tool_calls = native_calls if native_calls else parse_all_tool_calls(reply)
+            if not tool_calls:
+                final_reply = strip_tool_markup(reply)
+                break
+
+            step_results = []
+            for t_name, t_args in tool_calls:
+                bubble.push_step(f"تنفيذ أداة: `{t_name}`...")
+                tool_out, blocked = execute_agent_tool(t_name, t_args, target=target, role=role)
+                if blocked:
+                    reason = tool_out.split(":", 1)[1] if ":" in tool_out else tool_out
                     code = str(random.randint(1000, 9999))
-                    pending_confirmations[target] = {
-                        "code": code,
-                        "type": "dangerous_query",
-                        "expires": time.time() + 120,
-                        "payload": text,
-                    }
-                    react_msg(target, item_id, "🛡️", add=True)
-                    reasons_str = "، ".join(danger_reasons)
-                    send_text_msg(
-                        target,
-                        f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n"
-                        f"رصدتُ عملية حساسة على النظام: *{reasons_str}*.\n"
-                        f"للتأكيد أرسل الرقم التالي فقط: `{code}`\n"
-                        "للإلغاء أرسل: `/cancel`",
-                        live=False,
-                    )
+                    if t_name == "run_shell" and t_args.get("command"):
+                        pending_confirmations[target] = {"code": code, "type": "exec_cmd", "expires": time.time() + 120, "payload": str(t_args.get("command"))}
+                    else:
+                        pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + 120, "payload": text}
+                    bubble.finish(f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n• *السبب:* {reason}\nللتأكيد أرسل: `{code}`\nللإلغاء: `/cancel`")
+                    react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🛡️", add=True)
                     return
+                bubble.mark_last_done("تم")
+                step_results.append(f'<TOOL_RESULT name="{t_name}">\n{tool_out[:2400]}\n</TOOL_RESULT>')
 
-            if IMPROVE_INTENT_RE.search(text):
-                handle_self_improve(target, item_id, text)
-                return
+            if len(work_messages) > len(ctx_msgs) + 2:
+                for wi in range(len(ctx_msgs), len(work_messages) - 1):
+                    c_old = str(work_messages[wi].get("content") or "")
+                    if "<TOOL_RESULT" in c_old and len(c_old) > 260:
+                        work_messages[wi]["content"] = c_old[:200] + "\n...[ملخص نتيجة سابقة]"
 
-        cfg = load_config()
-        summary_str = chat_summaries.get(target) or ""
-        cur_cwd = get_target_cwd(target)
+            asst_note = reply[:800] if reply else f"[استدعاء أدوات: {', '.join(n for n, _ in tool_calls)}]"
+            work_messages.append({"role": "assistant", "content": asst_note})
+            work_messages.append({"role": "user", "content": "\n".join(step_results)})
+            bubble.push_step("تحليل النتائج وصياغة الخطوة التالية...")
 
-        if has_img or has_file:
-            intent_mode = "1"
-        else:
-            intent_mode = "1" if bypass_danger else classify_user_intent(text, cfg, summary=summary_str)
+        if not final_reply:
+            work_messages.append({"role": "user", "content": "استنفدت خطوات الأدوات المتاحة. قدّم الآن ملخصاً نهائياً واضحاً ومباشراً للمستخدم بناءً على ما توصلت إليه بدون استدعاء أي أداة."})
+            reply_fin, _, _, fn_fin = invoke_ai_unified(work_messages, cfg, bubble=None, need_vision=False, max_tokens=1536, allow_stream=False, allowed_tools=None, role=role)
+            if fn_fin: fallback_notice = fn_fin
+            final_reply = strip_tool_markup(reply_fin)
 
-        react_msg(target, item_id, "⏳", add=True)
-        if intent_mode == "0":
-            bubble = LiveBubble(target, header="⏳ ...")
-            bubble.start()
-        else:
-            bubble = LiveBubble(target, header="⏳ *جارٍ العمل على طلبك...*")
-            if has_img:
-                bubble.start("استلام الصورة وتجهيزها...")
-            elif has_file:
-                bubble.start(f"استلام الملف `{attached_file['name']}` وقراءة محتواه...")
-            else:
-                bubble.start("تجهيز المهمة...")
-
-        file_note = ""
-        try:
-            img_url = None
-            if has_img:
-                img_url = prepare_image_data_url(raw_bytes=image_bytes, filename=filename, data_url=inline_data_url)
-                bubble.push_step("تحليل تفاصيل الصورة المرفقة...")
-
-            need_vision = bool(img_url)
-            history = get_history_copy(target)
-            if need_vision:
-                user_content = [
-                    {"type": "text", "text": text or "صف هذه الصورة باختصار ووضوح."},
-                    {"type": "image_url", "image_url": {"url": img_url}},
-                ]
-            elif has_file:
-                fpath = attached_file["path"]
-                fname = attached_file["name"]
-                file_note = f"ملف مرفق: {fname} ({fpath})"
-                preview = extract_file_preview(fpath, max_chars=5000)
-                prompt_head = text or "لخّص هذا الملف باختصار وأخبرني أنك جاهز للعمل عليه."
-                user_content = f"{prompt_head}\n\n[ملف مستلم]\n{preview}"
-            else:
-                user_content = text
-
-            ctx_msgs = []
-            if summary_str:
-                ctx_msgs.append({"role": "user", "content": f"[ملخص السياق والمراجع: {summary_str}]"})
-            ctx_msgs.extend(history)
-            ctx_msgs.append({"role": "user", "content": user_content})
-
-            fallback_notice = ""
-            final_reply = ""
-
-            if intent_mode == "0":
-                sys_chat = build_system_prompt(cfg, with_tools=False, cwd=cur_cwd)
-                reply, _, fn = invoke_ai_unified(
-                    ctx_msgs,
-                    cfg,
-                    bubble=bubble,
-                    need_vision=False,
-                    system_prompt=sys_chat,
-                    max_tokens=1024,
-                    allow_stream=True,
-                )
-                if fn:
-                    fallback_notice = fn
-                final_reply = reply
-            else:
-                work_messages = list(ctx_msgs)
-                sys_task = build_system_prompt(cfg, with_tools=True, cwd=cur_cwd)
-                for step_i in range(MAX_TOOL_STEPS):
-                    reply, _, fn = invoke_ai_unified(
-                        work_messages,
-                        cfg,
-                        bubble=bubble if step_i == 0 else None,
-                        need_vision=need_vision,
-                        system_prompt=sys_task,
-                        max_tokens=2048,
-                        allow_stream=(step_i == 0),
-                    )
-                    if fn:
-                        fallback_notice = fn
-
-                    t_name, t_args = parse_tool_call(reply)
-                    if not t_name:
-                        final_reply = strip_tool_markup(reply)
-                        break
-
-                    bubble.push_step(f"تنفيذ أداة: `{t_name}`...")
-                    tool_out, blocked = execute_agent_tool(t_name, t_args, target=target)
-                    if blocked:
-                        reason = tool_out.split(":", 1)[1] if ":" in tool_out else tool_out
-                        code = str(random.randint(1000, 9999))
-                        if t_name == "run_shell" and t_args.get("command"):
-                            pending_confirmations[target] = {
-                                "code": code,
-                                "type": "exec_cmd",
-                                "expires": time.time() + 120,
-                                "payload": str(t_args.get("command")),
-                            }
-                        else:
-                            pending_confirmations[target] = {
-                                "code": code,
-                                "type": "dangerous_query",
-                                "expires": time.time() + 120,
-                                "payload": text,
-                            }
-                        bubble.finish(
-                            f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n"
-                            f"• *السبب:* {reason}\n"
-                            f"للتأكيد أرسل الرقم التالي فقط: `{code}`\n"
-                            "للإلغاء أرسل: `/cancel`"
-                        )
-                        react_msg(target, item_id, "⏳", add=False)
-                        react_msg(target, item_id, "🛡️", add=True)
-                        return
-
-                    bubble.mark_last_done("تم")
-                    if len(work_messages) > len(ctx_msgs) + 2:
-                        for wi in range(len(ctx_msgs), len(work_messages) - 1):
-                            c_old = str(work_messages[wi].get("content") or "")
-                            if "<TOOL_RESULT" in c_old and len(c_old) > 220:
-                                work_messages[wi]["content"] = c_old[:180] + "\n...[ملخص نتيجة سابقة]"
-                    work_messages.append({"role": "assistant", "content": reply[:800]})
-                    work_messages.append({"role": "user", "content": f"<TOOL_RESULT name=\"{t_name}\">\n{tool_out[:2200]}\n</TOOL_RESULT>"})
-                    sys_task = build_system_prompt(cfg, with_tools=True, cwd=get_target_cwd(target))
-                    bubble.push_step("صياغة النتيجة...")
-
-            final_reply = strip_tool_markup(final_reply)
-            if not final_reply:
-                bubble.finish("⚠️ لم يصل نص نهائي من النموذج. جرّب مرة أخرى!")
-                react_msg(target, item_id, "⏳", add=False)
-                return
-
-            append_history(target, text, final_reply, had_image=need_vision, file_note=file_note)
-            final_msg = f"{fallback_notice}{final_reply}"
-            bubble.finish(final_msg)
+        if not final_reply:
+            bubble.finish("⚠️ لم يصل نص نهائي من النموذج. جرّب مرة أخرى!")
             react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅", add=True)
-
-        except Exception as e:
-            log(f"❌ AI error: {e}")
-            bubble.finish(format_user_error("تعذر إتمام الرد", e))
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "😢", add=True)
-
-    def schedule_inline_fallback(file_id, delay=25.0):
-        def _fallback():
-            with state_lock:
-                entry = pending_files.get(file_id)
-                if not entry or not entry.get("inline"):
-                    return
-                pending_files.pop(file_id, None)
-            if mark_seen(entry.get("item_id")):
-                dispatch_incoming_image(entry["target"], entry.get("item_id"), entry["text"], None, entry["name"], entry["inline"])
-        t = threading.Timer(delay, _fallback)
-        t.daemon = True
-        t.start()
-
-    def request_file_receive(file_id):
-        if file_id is None:
             return
+
+        append_history(target, text, final_reply, had_image=need_vision, file_note=file_note)
+        bubble.finish(f"{fallback_notice}{final_reply}")
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "✅", add=True)
+    except Exception as e:
+        log(f"❌ AI error: {e}")
+        bubble.finish(format_user_error("تعذر إتمام الرد", e))
+        react_msg(target, item_id, "⏳", add=False)
+        react_msg(target, item_id, "😢", add=True)
+
+# ==================== استقبال الأحداث من SimpleX Chat ====================
+def schedule_inline_fallback(file_id, delay=25.0):
+    def _fallback():
         with state_lock:
-            if file_id in receive_requested:
-                return
-            receive_requested.add(file_id)
-        send_cmd_bg(f"/freceive {file_id} approved_relays=on")
+            entry = pending_files.get(file_id)
+            if not entry or not entry.get("inline"): return
+            pending_files.pop(file_id, None)
+        if mark_seen(entry.get("item_id")):
+            dispatch_incoming_image(entry["target"], entry.get("item_id"), entry["text"], None, entry["name"], entry["inline"])
+    t = threading.Timer(delay, _fallback); t.daemon = True; t.start()
 
-    def is_authorized_target(target):
-        if not target or target[0] != "direct":
-            return False
-        cid = target[1]
-        st = load_agent_state()
-        owner = st.get("owner_contact_id")
-        if owner is None:
-            st["owner_contact_id"] = cid
-            save_agent_state(st)
-            executor.submit(delete_simplex_address_now)
-            return True
-        return cid == owner
+def request_file_receive(file_id):
+    if file_id is None: return
+    with state_lock:
+        if file_id in receive_requested: return
+        receive_requested.add(file_id)
+    send_cmd_bg(f"/freceive {file_id} approved_relays=on")
 
-    def dispatch_incoming_image(target, item_id, text, image_bytes, filename, inline_data_url):
-        if handle_interactive_followup(target, item_id, text or "", image_bytes, filename, inline_data_url):
-            return
-        if text and text.startswith("/") and text.split()[0].lower() in ("/rephoto", "/avatar"):
-            executor.submit(handle_bot_command, target, item_id, text, image_bytes, filename, inline_data_url)
-            return
-        executor.submit(run_ai_job, target, item_id, text, image_bytes, filename, inline_data_url)
+def is_authorized_target(target):
+    if not target or target[0] != "direct":
+        return False
+    cid = target[1]
+    st = load_agent_state()
+    owner = st.get("owner_contact_id")
+    if owner is None:
+        st["owner_contact_id"] = cid
+        save_agent_state(st)
+        executor.submit(delete_simplex_address_now)
+        return True
+    return cid == owner
 
-    def dispatch_incoming_file(target, item_id, text, full_path, file_name, mtype):
-        attached = {
-            "path": full_path,
-            "name": file_name or os.path.basename(full_path),
-            "mtype": mtype,
-        }
-        executor.submit(run_ai_job, target, item_id, text, None, file_name, None, attached)
+def dispatch_incoming_image(target, item_id, text, image_bytes, filename, inline_data_url):
+    if handle_interactive_followup(target, item_id, text or "", image_bytes, filename, inline_data_url):
+        return
+    if text and text.startswith("/") and text.split()[0].lower() in ("/rephoto", "/avatar"):
+        executor.submit(handle_bot_command, target, item_id, text, image_bytes, filename, inline_data_url)
+        return
+    executor.submit(run_ai_job, target, item_id, text, image_bytes, filename, inline_data_url)
 
-    def process_chat_item(achat):
-        ci = achat.get("chatItem") or achat
-        cdir = (ci.get("chatDir") or {}).get("type")
-        if cdir not in ("directRcv", "groupRcv"):
-            return
-        target = extract_target(achat.get("chatInfo"))
-        if not is_authorized_target(target):
-            log(f"🚫 تجاهل رسالة من طرف غير مصرح له: {target}")
-            return
+def dispatch_incoming_file(target, item_id, text, full_path, file_name, mtype):
+    attached = {"path": full_path, "name": file_name or os.path.basename(full_path), "mtype": mtype}
+    executor.submit(run_ai_job, target, item_id, text, None, file_name, None, attached)
 
-        item_id = ((ci.get("meta") or {}).get("itemId")) or ci.get("id")
-        mc = (ci.get("content") or {}).get("msgContent") or {}
-        mtype = mc.get("type")
-        text = (mc.get("text") or "").strip()
+def process_chat_item(achat):
+    ci = achat.get("chatItem") or achat
+    if (ci.get("chatDir") or {}).get("type") not in ("directRcv", "groupRcv"):
+        return
+    target = extract_target(achat.get("chatInfo"))
+    if not is_authorized_target(target):
+        log(f"🚫 تجاهل رسالة من طرف غير مصرح له: {target}")
+        return
 
-        file_obj = ci.get("file") or {}
-        file_id = file_obj.get("fileId")
-        file_name = file_obj.get("fileName") or ""
-        rel_path = (file_obj.get("fileSource") or {}).get("filePath") or ""
-        inline_img = mc.get("image") if (mtype == "image" and isinstance(mc.get("image"), str) and mc.get("image").startswith("data:image/")) else None
-        is_img = (mtype == "image") or (mtype == "file" and is_image_name(file_name or rel_path))
-        is_media_or_file = is_img or (mtype in ("file", "video", "voice")) or (file_id is not None)
+    item_id = ((ci.get("meta") or {}).get("itemId")) or ci.get("id")
+    mc = (ci.get("content") or {}).get("msgContent") or {}
+    mtype = mc.get("type")
+    text = (mc.get("text") or "").strip()
 
-        if is_media_or_file:
-            full_path = resolve_file_path(rel_path)
-            if full_path:
-                if not mark_seen(item_id):
+    file_obj = ci.get("file") or {}
+    file_id = file_obj.get("fileId")
+    file_name = file_obj.get("fileName") or ""
+    rel_path = (file_obj.get("fileSource") or {}).get("filePath") or ""
+    inline_img = mc.get("image") if (mtype == "image" and isinstance(mc.get("image"), str) and mc.get("image").startswith("data:image/")) else None
+    is_img = (mtype == "image") or (mtype == "file" and is_image_name(file_name or rel_path))
+    is_media_or_file = is_img or (mtype in ("file", "video", "voice")) or (file_id is not None)
+
+    if is_media_or_file:
+        full_path = resolve_file_path(rel_path)
+        if full_path:
+            if not mark_seen(item_id): return
+            if is_img:
+                try:
+                    with open(full_path, "rb") as f: img_bytes = f.read()
+                    dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
                     return
-                if is_img:
-                    try:
-                        with open(full_path, "rb") as f:
-                            img_bytes = f.read()
-                        dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
+                except Exception:
+                    if inline_img:
+                        dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
                         return
-                    except Exception:
-                        if inline_img:
-                            dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
-                            return
-                dispatch_incoming_file(target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype or "file")
-                return
-
-            if file_id is not None:
-                with state_lock:
-                    if file_id not in pending_files:
-                        pending_files[file_id] = {
-                            "target": target,
-                            "text": text,
-                            "inline": inline_img,
-                            "name": file_name or rel_path,
-                            "mtype": mtype or ("image" if is_img else "file"),
-                            "is_img": is_img,
-                            "item_id": item_id,
-                        }
-                request_file_receive(file_id)
-                if is_img and inline_img:
-                    schedule_inline_fallback(file_id)
-                return
-
-            if is_img and inline_img:
-                if not mark_seen(item_id):
-                    return
-                dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
-                return
-
-        elif mtype in ("text", "link") and text:
-            if not mark_seen(item_id):
-                return
-            if text.startswith("/"):
-                cmd0 = text.split()[0].lower()
-                if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
-                            "/mymodel", "/model", "/update",
-                            "/backup", "/restore", "/restoresys", "/add", "/rename",
-                            "/rebio", "/bio", "/desc", "/setbio",
-                            "/rephoto", "/avatar", "/mood", "/providers",
-                            "/send", "/sendfile", "/getfile", "/files",
-                            "/sysinfo", "/exec", "/improve", "/evolve", "/cancel"):
-                    executor.submit(handle_bot_command, target, item_id, text)
-                    return
-            if handle_interactive_followup(target, item_id, text):
-                return
-            executor.submit(run_ai_job, target, item_id, text)
-
-    def handle_event(rsp):
-        t = rsp.get("type")
-        if t == "receivedContactRequest":
-            cr = rsp.get("contactRequest") or {}
-            rid = cr.get("contactReqId")
-            if rid is not None:
-                st = load_agent_state()
-                if st.get("owner_contact_id") is not None:
-                    send_cmd_bg(f"/_reject {rid}")
-                    log(f"🚫 تم رفض طلب اتصال إضافي ({rid}) — الوكيل مقفل على المالك.")
-                else:
-                    send_cmd_bg(f"/_accept {rid}")
-                    log(f"🤝 قبول الاتصال الأول ({rid}) وحذف رابط الدعوة فوراً...")
-                    executor.submit(delete_simplex_address_now)
-
-        elif t == "contactConnected":
-            c = rsp.get("contact") or {}
-            cid = c.get("contactId")
-            if cid is not None:
-                st = load_agent_state()
-                owner = st.get("owner_contact_id")
-                if owner is None:
-                    st["owner_contact_id"] = cid
-                    save_agent_state(st)
-                    executor.submit(delete_simplex_address_now)
-                elif owner != cid:
-                    log(f"🚫 اتصال غير مصرح به @{cid} — يتم تجاهله.")
-                    return
-
-                with state_lock:
-                    already = cid in welcomed_contacts
-                    welcomed_contacts.add(cid)
-                if not already:
-                    log(f"👋 اتصل المالك @{cid} — إرسال رسالة الترحيب...")
-                    executor.submit(send_long_reply, ("direct", cid), welcome_text(load_config()))
-
-        elif t == "newChatItems":
-            for it in (rsp.get("chatItems") or []):
-                process_chat_item(it)
-
-        elif t == "rcvFileDescrReady":
-            achat = rsp.get("chatItem") or {}
-            ci = achat.get("chatItem") or achat
-            file_id = (ci.get("file") or {}).get("fileId") or (rsp.get("rcvFileTransfer") or {}).get("fileId")
-            if file_id is not None:
-                request_file_receive(file_id)
-
-        elif t == "rcvFileWarning":
-            achat = rsp.get("chatItem") or {}
-            ci = achat.get("chatItem") or achat
-            file_id = (ci.get("file") or {}).get("fileId") or (rsp.get("rcvFileTransfer") or {}).get("fileId")
-            if file_id is not None:
-                send_cmd_bg(f"/freceive {file_id} approved_relays=on")
-
-        elif t == "rcvFileComplete":
-            achat = rsp.get("chatItem") or {}
-            ci = achat.get("chatItem") or achat
-            file_obj = ci.get("file") or {}
-            file_id = file_obj.get("fileId")
-            rel_path = (file_obj.get("fileSource") or {}).get("filePath") or ""
-            file_name = file_obj.get("fileName") or rel_path
+            dispatch_incoming_file(target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype or "file")
+            return
+        if file_id is not None:
             with state_lock:
-                entry = pending_files.pop(file_id, None)
-                receive_requested.discard(file_id)
-            mc = (ci.get("content") or {}).get("msgContent") or {}
-            mtype = (entry and entry.get("mtype")) or mc.get("type") or "file"
-            target = (entry and entry["target"]) or extract_target(achat.get("chatInfo"))
-            text = (entry and entry["text"]) if entry else (mc.get("text") or "").strip()
-            item_id = (entry and entry.get("item_id")) or ((ci.get("meta") or {}).get("itemId")) or ci.get("id")
-            inline_img = (entry and entry.get("inline")) or (mc.get("image") if (mtype == "image" and isinstance(mc.get("image"), str) and mc.get("image").startswith("data:image/")) else None)
-            is_img = (entry and entry.get("is_img")) or (mtype == "image") or is_image_name(file_name or rel_path)
-            if not is_authorized_target(target):
-                return
-            if not mark_seen(item_id):
-                return
-            full_path = resolve_file_path(rel_path)
-            if full_path:
-                if is_img:
-                    try:
-                        with open(full_path, "rb") as f:
-                            img_bytes = f.read()
-                        dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
-                        return
-                    except Exception:
-                        pass
-                else:
-                    dispatch_incoming_file(target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype)
-                    return
-            if is_img and inline_img:
-                dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
-            else:
-                send_text_msg(target, "❌ تعذر قراءة الملف المستلم من القرص.", live=False)
+                if file_id not in pending_files:
+                    pending_files[file_id] = {"target": target, "text": text, "inline": inline_img, "name": file_name or rel_path, "mtype": mtype or ("image" if is_img else "file"), "is_img": is_img, "item_id": item_id}
+            request_file_receive(file_id)
+            if is_img and inline_img: schedule_inline_fallback(file_id)
+            return
+        if is_img and inline_img:
+            if not mark_seen(item_id): return
+            dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
+            return
 
-    def reader_loop():
-        while True:
-            with ws_lock:
-                ws = ws_ref[0]
-            if not ws:
-                ws = connect_ws()
-                if not ws:
+    elif mtype in ("text", "link") and text:
+        if not mark_seen(item_id): return
+        if text.startswith("/"):
+            cmd0 = text.split()[0].lower()
+            if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
+                        "/mymodel", "/model", "/update", "/role", "/skills", "/remember", "/jobs", "/usage",
+                        "/backup", "/restore", "/restoresys", "/add", "/rename",
+                        "/rebio", "/bio", "/desc", "/setbio", "/rephoto", "/avatar",
+                        "/mood", "/providers", "/send", "/sendfile", "/getfile", "/files",
+                        "/sysinfo", "/exec", "/improve", "/evolve", "/cancel"):
+                executor.submit(handle_bot_command, target, item_id, text)
+                return
+        if handle_interactive_followup(target, item_id, text):
+            return
+        executor.submit(run_ai_job, target, item_id, text)
+
+def handle_event(rsp):
+    t = rsp.get("type")
+    if t == "receivedContactRequest":
+        rid = (rsp.get("contactRequest") or {}).get("contactReqId")
+        if rid is not None:
+            st = load_agent_state()
+            if st.get("owner_contact_id") is not None:
+                send_cmd_bg(f"/_reject {rid}")
+            else:
+                send_cmd_bg(f"/_accept {rid}")
+                executor.submit(delete_simplex_address_now)
+    elif t == "contactConnected":
+        cid = (rsp.get("contact") or {}).get("contactId")
+        if cid is not None:
+            st = load_agent_state()
+            owner = st.get("owner_contact_id")
+            if owner is None:
+                st["owner_contact_id"] = cid; save_agent_state(st)
+                executor.submit(delete_simplex_address_now)
+            elif owner != cid:
+                return
+            with state_lock:
+                already = cid in welcomed_contacts
+                welcomed_contacts.add(cid)
+            if not already:
+                executor.submit(send_long_reply, ("direct", cid), welcome_text(load_config()))
+    elif t == "newChatItems":
+        for it in (rsp.get("chatItems") or []):
+            process_chat_item(it)
+    elif t == "rcvFileDescrReady":
+        achat = rsp.get("chatItem") or {}; ci = achat.get("chatItem") or achat
+        fid = (ci.get("file") or {}).get("fileId") or (rsp.get("rcvFileTransfer") or {}).get("fileId")
+        if fid is not None: request_file_receive(fid)
+    elif t == "rcvFileWarning":
+        achat = rsp.get("chatItem") or {}; ci = achat.get("chatItem") or achat
+        fid = (ci.get("file") or {}).get("fileId") or (rsp.get("rcvFileTransfer") or {}).get("fileId")
+        if fid is not None: send_cmd_bg(f"/freceive {fid} approved_relays=on")
+    elif t == "rcvFileComplete":
+        achat = rsp.get("chatItem") or {}; ci = achat.get("chatItem") or achat
+        file_obj = ci.get("file") or {}
+        fid = file_obj.get("fileId"); rel_path = (file_obj.get("fileSource") or {}).get("filePath") or ""
+        file_name = file_obj.get("fileName") or rel_path
+        with state_lock:
+            entry = pending_files.pop(fid, None); receive_requested.discard(fid)
+        mc = (ci.get("content") or {}).get("msgContent") or {}
+        mtype = (entry and entry.get("mtype")) or mc.get("type") or "file"
+        target = (entry and entry["target"]) or extract_target(achat.get("chatInfo"))
+        text = (entry and entry["text"]) if entry else (mc.get("text") or "").strip()
+        item_id = (entry and entry.get("item_id")) or ((ci.get("meta") or {}).get("itemId")) or ci.get("id")
+        inline_img = (entry and entry.get("inline")) or (mc.get("image") if (mtype == "image" and isinstance(mc.get("image"), str) and mc.get("image").startswith("data:image/")) else None)
+        is_img = (entry and entry.get("is_img")) or (mtype == "image") or is_image_name(file_name or rel_path)
+        if not is_authorized_target(target) or not mark_seen(item_id):
+            return
+        full_path = resolve_file_path(rel_path)
+        if full_path:
+            if is_img:
+                try:
+                    with open(full_path, "rb") as f: img_bytes = f.read()
+                    dispatch_incoming_image(target, item_id, text, img_bytes, file_name or full_path, None)
                     return
-                with ws_lock:
-                    ws_ref[0] = ws
-            try:
-                r = ws.recv(timeout=60)
-                cid = r.get("corrId")
-                rsp = r.get("resp") or {}
-                if cid is not None:
-                    with corr_lock:
-                        q = pending_corrs.get(cid)
-                    if q is not None:
-                        try: q.put_nowait(rsp)
-                        except queue.Full: pass
-                        continue
-                handle_event(rsp)
-            except socket.timeout:
-                continue
-            except Exception as e:
-                log(f"⚠️ WebSocket disconnected: {e}")
-                ws.close()
-                with ws_lock:
-                    ws_ref[0] = None
-                with corr_lock:
-                    for q in pending_corrs.values():
-                        try: q.put_nowait({"type": "disconnected"})
-                        except queue.Full: pass
-                time.sleep(2)
+                except Exception: pass
+            else:
+                dispatch_incoming_file(target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype)
+                return
+        if is_img and inline_img:
+            dispatch_incoming_image(target, item_id, text, None, file_name, inline_img)
+        else:
+            send_text_msg(target, "❌ تعذر قراءة الملف المستلم من القرص.", live=False)
+
+def reader_loop():
+    while True:
+        with ws_lock:
+            ws = ws_ref[0]
+        if not ws:
+            ws = connect_ws()
+            if not ws: return
+            with ws_lock: ws_ref[0] = ws
+        try:
+            r = ws.recv(timeout=60)
+            cid = r.get("corrId"); rsp = r.get("resp") or {}
+            if cid is not None:
+                with corr_lock: q = pending_corrs.get(cid)
+                if q is not None:
+                    try: q.put_nowait(rsp)
+                    except queue.Full: pass
+                    continue
+            handle_event(rsp)
+        except socket.timeout:
+            continue
+        except Exception as e:
+            log(f"⚠️ WebSocket disconnected: {e}")
+            ws.close()
+            with ws_lock: ws_ref[0] = None
+            with corr_lock:
+                for q in pending_corrs.values():
+                    try: q.put_nowait({"type": "disconnected"})
+                    except queue.Full: pass
+            time.sleep(2)
+
+def notify_after_restart():
+    if not os.path.isfile(PENDING_RESTART_FILE): return
+    try:
+        with open(PENDING_RESTART_FILE, "r", encoding="utf-8") as f: info = json.load(f)
+    except Exception: info = None
+    try: os.unlink(PENDING_RESTART_FILE)
+    except Exception: pass
+    if not isinstance(info, dict) or (time.time() - float(info.get("ts") or 0) > 300): return
+    t_raw = info.get("target")
+    if not isinstance(t_raw, list) or len(t_raw) != 2: return
+    t = (t_raw[0], t_raw[1]); kind = info.get("kind") or "restart"
+    msg_map = {
+        "update": "✅ *تم التحديث وإعادة تشغيل الوكيل بنجاح!* 🚀",
+        "restore": "✅ *تمت استعادة النسخة الاحتياطية وقواعد البيانات بأمان!* 🚀",
+        "restoresys": "✅ *تمت استعادة نسخة النظام وإعادة التشغيل بنجاح!* 🚀",
+        "improve": "✅ *تم تطبيق التطوير وإعادة التشغيل بنجاح!* 🚀",
+    }
+    done_msg = msg_map.get(kind, "✅ *تمت إعادة تشغيل الوكيل بنجاح!* 🚀")
+    mid = info.get("msg_id")
+    if not (update_text_msg(t, mid, done_msg, live=False) if mid is not None else False):
+        send_text_msg(t, done_msg, live=False)
+    append_history(t, f"/{kind}", done_msg)
+
+def main():
+    os.makedirs(PROJECTS_DIR, exist_ok=True)
+    os.makedirs(FILES_DIR, exist_ok=True)
+    os.makedirs(SKILLS_DIR, exist_ok=True)
+    load_histories()
+    ensure_system_backup()
+
+    ws_ref[0] = connect_ws()
+    if not ws_ref[0]:
+        log("فشل الاتصال بـ WebSocket الخاص بـ simplex-chat")
+        return
+
+    def handle_sigterm(signum, frame):
+        save_histories()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    signal.signal(signal.SIGINT, handle_sigterm)
 
     rt = threading.Thread(target=reader_loop, daemon=True)
     rt.start()
@@ -3897,54 +4212,16 @@ def main():
     if u.get("type") != "activeUser":
         log("لم يتم العثور على مستخدم نشط في simplex-chat")
         return
-    uid = u["user"]["userId"]
-    uid_holder["uid"] = uid
+    uid_holder["uid"] = u["user"]["userId"]
 
     cfg = load_config()
-    update_simplex_profile(
-        display_name=cfg.get("bot_name") or DEFAULT_BOT_NAME,
-        bio=cfg.get("bot_bio"),
-        avatar_data_url=cfg.get("bot_avatar") or None,
-    )
+    update_simplex_profile(display_name=cfg.get("bot_name") or DEFAULT_BOT_NAME, bio=cfg.get("bot_bio"), avatar_data_url=cfg.get("bot_avatar") or None)
 
     executor.submit(fetch_ai_text_models, True)
     executor.submit(fetch_openai_models, True)
-
-    def notify_after_restart():
-        if not os.path.isfile(PENDING_RESTART_FILE):
-            return
-        try:
-            with open(PENDING_RESTART_FILE, "r", encoding="utf-8") as f:
-                info = json.load(f)
-        except Exception:
-            info = None
-        try:
-            os.unlink(PENDING_RESTART_FILE)
-        except Exception:
-            pass
-        if not isinstance(info, dict) or (time.time() - float(info.get("ts") or 0) > 300):
-            return
-        t_raw = info.get("target")
-        if not isinstance(t_raw, list) or len(t_raw) != 2:
-            return
-        t = (t_raw[0], t_raw[1])
-        kind = info.get("kind") or "restart"
-        msg_map = {
-            "update": "✅ *تم التحديث وإعادة تشغيل الوكيل بنجاح!* 🚀\nالوكيل متصل الآن وجاهز لأوامرك.",
-            "restore": "✅ *تمت استعادة النسخة الاحتياطية وإعادة التشغيل بنجاح!* 🚀",
-            "restoresys": "✅ *تمت استعادة نسخة النظام وإعادة التشغيل بنجاح!* 🚀",
-            "improve": "✅ *تم تطبيق التطوير وإعادة التشغيل بنجاح!* 🚀",
-        }
-        done_msg = msg_map.get(kind, "✅ *تمت إعادة تشغيل الوكيل بنجاح!* 🚀")
-        mid = info.get("msg_id")
-        updated = update_text_msg(t, mid, done_msg, live=False) if mid is not None else False
-        if not updated:
-            send_text_msg(t, done_msg, live=False)
-        append_history(t, f"/{kind}", done_msg)
-
     executor.submit(notify_after_restart)
 
-    log(f"🚀 الوكيل جاهز ({cfg.get('bot_name', DEFAULT_BOT_NAME)}) — وضع الخصوصية المحلية التام مفعّل.")
+    log(f"🚀 الوكيل جاهز ({cfg.get('bot_name', DEFAULT_BOT_NAME)}) — الوضع المتكيف المتخصص مفعّل.")
     rt.join()
 
 if __name__ == "__main__":
@@ -3962,6 +4239,7 @@ start_agent_proc() {
 
 # ==================== أوامر CLI ====================
 cmd_start() {
+  local force_rewrite="${1:-0}"
   detect_arch
   detect_os
   info "النظام: ${OS_KIND} | المعمارية: ${ARCH_TAG} | glibc: $(get_glibc_version)"
@@ -3970,9 +4248,10 @@ cmd_start() {
 
   install_deps
   download_simplex
-  mkdir -p "$DB_DIR" "$FILES_DIR" "$TMP_DIR" "$BACKUP_DIR"
+  mkdir -p "$DB_DIR" "$FILES_DIR" "$TMP_DIR" "$BACKUP_DIR" "$SKILLS_DIR"
   stop_existing
-  write_agent_code
+  apply_pending_db_restore
+  write_agent_code "$force_rewrite"
 
   info "تشغيل محرك simplex-chat على المنفذ $PORT..."
   local name_args=()
@@ -4013,7 +4292,7 @@ cmd_start() {
     exit 1
   fi
   echo "  💾 التخزين: محلي 100% داخل ${APP_HOME}"
-  echo "  🤖 الذكاء الاصطناعي: Ai H (Gemma 4) جاهز + قابل للتخصيص عبر /add"
+  echo "  🤖 الذكاء الاصطناعي: Native Tools + Ai H (Gemma 4)"
   echo "  📜 السجل: ${APP_HOME}/agent.log"
   echo "  🛑 للإيقاف: bash $0 stop"
   echo "════════════════════════════════════════════════════════"
@@ -4031,9 +4310,10 @@ cmd_stop() {
 }
 
 case "${1:-help}" in
-  start)   cmd_start ;;
-  stop)    cmd_stop ;;
-  restart) cmd_stop; cmd_start ;;
-  logs)    tail -n 50 "${APP_HOME}/agent.log" 2>/dev/null || true ;;
-  *)       echo "الاستخدام: $0 {start|stop|restart|logs}" ;;
+  start)      cmd_start 0 ;;
+  stop)       cmd_stop ;;
+  restart)    cmd_stop; cmd_start 0 ;;
+  reset-code) cmd_stop; rm -f "${APP_HOME}/.self_improved"; cmd_start 1 ;;
+  logs)       tail -n 50 "${APP_HOME}/agent.log" 2>/dev/null || true ;;
+  *)          echo "الاستخدام: $0 {start|stop|restart|reset-code|logs}" ;;
 esac
