@@ -2606,23 +2606,99 @@ def audio_mime_for_ext(path):
         ".aac": "audio/aac", ".flac": "audio/flac", ".webm": "audio/webm",
     }.get(ext, "audio/ogg")
 
-def transcribe_audio_file(file_path, cfg):
-    prov = resolve_voice_stt_provider(cfg)
-    if not prov or not prov.get("api_key"):
-        raise AIError(
-            "لم يتم ضبط مزود تحويل الصوت إلى نص (STT) بعد.",
-            hint="اربط Gemini أو Groq Whisper أو OpenAI أو Custom عبر الأمر `/voice`.",
-        )
-    ptype = prov["type"]
-    api_key = prov["api_key"]
-    with open(file_path, "rb") as f:
-        raw_bytes = f.read()
-    mime = audio_mime_for_ext(file_path)
-    fname = os.path.basename(file_path)
 
+# ==================== محرك الاكتشاف الذاتي للنماذج والإصلاح التلقائي ====================
+discovered_models_cache = {}  # (ptype, key_hash) -> {"ts": float, "models": [...], "live": [...]}
+
+def discover_gemini_models(api_key, force=False):
+    kh = hashlib.sha256((api_key or "").encode()).hexdigest()[:12]
+    ent = discovered_models_cache.get(("gemini", kh))
+    if not force and ent and (time.time() - ent["ts"] < 600):
+        return ent["models"], ent["live"]
+
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    status, body = http_request_raw(url, "GET", {"x-goog-api-key": api_key, "User-Agent": BROWSER_UA}, timeout=15)
+    if status == 401 or status == 403:
+        raise AIError("مفتاح Gemini API غير صالح أو مرفوض.", status=401, body=body, hint="تأكد من صحة المفتاح من Google AI Studio.")
+    if status < 200 or status >= 300:
+        raise AIError(f"تعذر جلب قائمة نماذج Gemini (HTTP {status})", status=status, body=body)
+
+    data = json.loads(body)
+    stt_cands, live_cands = [], []
+    for m in (data.get("models") or []):
+        name = (m.get("name") or "").replace("models/", "")
+        methods = m.get("supportedGenerationMethods") or []
+        low = name.lower()
+        if not name:
+            continue
+        if "bidiGenerateContent" in methods:
+            live_cands.append(name)
+        if "generateContent" in methods:
+            if any(bad in low for bad in ("embedding", "imagen", "veo", "aqa", "tts", "robotics")):
+                continue
+            stt_cands.append(name)
+
+    def _rank_stt(n):
+        nl = n.lower()
+        score = 0
+        if "flash" in nl: score -= 30
+        if "lite" in nl: score += 5
+        if "pro" in nl: score -= 10
+        if "preview" in nl or "exp" in nl: score += 8
+        # Prefer newer versions (3.x > 2.5 > 2.0 > 1.5)
+        mver = re.search(r"(\d+)(?:\.(\d+))?", nl)
+        if mver:
+            score -= (int(mver.group(1)) * 20 + int(mver.group(2) or 0) * 2)
+        return (score, n)
+
+    def _rank_live(n):
+        nl = n.lower()
+        score = 0
+        if "native-audio" in nl: score -= 30
+        if "live" in nl: score -= 20
+        if "flash" in nl: score -= 10
+        return (score, n)
+
+    stt_cands.sort(key=_rank_stt)
+    live_cands.sort(key=_rank_live)
+    discovered_models_cache[("gemini", kh)] = {"ts": time.time(), "models": stt_cands, "live": live_cands}
+    return stt_cands, live_cands
+
+def discover_stt_models(ptype, api_key, endpoint=""):
     if ptype == "gemini":
-        model = prov.get("model") or "gemini-2.5-flash"
-        ep = prov.get("endpoint") or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        cands, _ = discover_gemini_models(api_key, force=True)
+        return cands
+    if ptype in ("groq", "openai"):
+        base = "https://api.groq.com/openai/v1/models" if ptype == "groq" else "https://api.openai.com/v1/models"
+        try:
+            status, body = http_request_raw(base, "GET", {"Authorization": f"Bearer {api_key}", "User-Agent": BROWSER_UA}, timeout=15)
+            if status in (401, 403):
+                raise AIError(f"مفتاح {ptype.upper()} غير صالح.", status=401, body=body)
+            if 200 <= status < 300:
+                items = (json.loads(body).get("data") or [])
+                w = [m["id"] for m in items if m.get("id") and ("whisper" in m["id"].lower() or "transcribe" in m["id"].lower())]
+                w.sort(key=lambda x: (0 if "turbo" in x.lower() else 1, x))
+                if w:
+                    return w
+        except AIError:
+            raise
+        except Exception:
+            pass
+        return ["whisper-large-v3-turbo", "whisper-large-v3"] if ptype == "groq" else ["gpt-4o-mini-transcribe", "whisper-1"]
+    return []
+
+def is_billing_or_auth_blocker(err_obj):
+    st = getattr(err_obj, "status", None)
+    body = f"{getattr(err_obj, 'body', '')} {err_obj}".lower()
+    if st in (401, 402):
+        return True, ("مفتاح API غير صالح أو منتهي الصلاحية." if st == 401 else "الخدمة تتطلب رصيداً أو تفعيل الدفع (Billing).")
+    if any(k in body for k in ("insufficient_quota", "billing", "payment required", "exceeded your current quota", "invalid_api_key", "api key not valid")):
+        return True, "مشكلة في الرصيد/الدفع أو صلاحية المفتاح من مزود الخدمة."
+    return False, ""
+
+def _transcribe_single_attempt(ptype, api_key, model, ep, headers_extra, fname, raw_bytes, mime):
+    if ptype == "gemini":
+        ep_use = ep or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         payload = {
             "contents": [{
@@ -2634,9 +2710,9 @@ def transcribe_audio_file(file_path, cfg):
             }],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
         }
-        status, body = http_request_raw(ep, "POST", {"Content-Type": "application/json", "x-goog-api-key": api_key}, json.dumps(payload).encode("utf-8"), timeout=60)
+        status, body = http_request_raw(ep_use, "POST", {"Content-Type": "application/json", "x-goog-api-key": api_key}, json.dumps(payload).encode("utf-8"), timeout=60)
         if status < 200 or status >= 300:
-            raise AIError(f"Gemini Audio HTTP {status}: {body[:200]}", status=status)
+            raise AIError(f"Gemini Audio HTTP {status}: {body[:220]}", status=status, body=body)
         data = json.loads(body)
         cands = data.get("candidates") or []
         parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
@@ -2645,28 +2721,24 @@ def transcribe_audio_file(file_path, cfg):
             raise AIError("لم يرجع Gemini نصاً من الملف الصوتي.")
         return txt
 
-    # Groq / OpenAI / Custom Whisper-compatible multipart endpoint
     if ptype == "groq":
-        ep = prov.get("endpoint") or "https://api.groq.com/openai/v1/audio/transcriptions"
-        model = prov.get("model") or "whisper-large-v3-turbo"
+        ep_use = ep or "https://api.groq.com/openai/v1/audio/transcriptions"
     elif ptype == "openai":
-        ep = prov.get("endpoint") or "https://api.openai.com/v1/audio/transcriptions"
-        model = prov.get("model") or "whisper-1"
+        ep_use = ep or "https://api.openai.com/v1/audio/transcriptions"
     else:
-        ep = prov.get("endpoint") or ""
-        model = prov.get("model") or "whisper-1"
-        if not ep:
+        ep_use = ep
+        if not ep_use:
             raise AIError("رابط Custom STT Endpoint غير محدد في `/voice`.")
 
     fields = {"model": model, "response_format": "json"}
     body_bytes, ctype = build_multipart_form(fields, "file", fname, raw_bytes, mime)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": ctype, "User-Agent": BROWSER_UA}
-    for k, v in (prov.get("headers") or {}).items():
+    for k, v in (headers_extra or {}).items():
         if k.lower() not in ("host", "content-length", "content-type"):
             headers[k] = v
-    status, body = http_request_raw(ep, "POST", headers, body_bytes, timeout=60)
+    status, body = http_request_raw(ep_use, "POST", headers, body_bytes, timeout=60)
     if status < 200 or status >= 300:
-        raise AIError(f"STT HTTP {status}: {body[:220]}", status=status)
+        raise AIError(f"STT HTTP {status}: {body[:220]}", status=status, body=body)
     try:
         j = json.loads(body)
         txt = (j.get("text") or j.get("transcript") or j.get("result") or "").strip()
@@ -2676,6 +2748,83 @@ def transcribe_audio_file(file_path, cfg):
         if body.strip():
             return body.strip()[:2000]
     raise AIError("استجابة فارغة من محرك تحويل الصوت.")
+
+def transcribe_audio_file(file_path, cfg):
+    """
+    نسخة ذاتية الإصلاح (Self-Healing):
+    إذا فشل النموذج (مثل 404 مهجور أو غير متاح)، يكتشف النماذج الحية تلقائياً،
+    يجربها، يحدّث الإعدادات لأول نموذج ناجح، أو يتحول لمزود صوتي بديل!
+    """
+    prov = resolve_voice_stt_provider(cfg)
+    if not prov or not prov.get("api_key"):
+        raise AIError(
+            "لم يتم ضبط مزود تحويل الصوت إلى نص (STT) بعد.",
+            hint="اربط Gemini أو Groq Whisper أو OpenAI أو Custom عبر الأمر `/voice`.",
+        )
+
+    with open(file_path, "rb") as f:
+        raw_bytes = f.read()
+    mime = audio_mime_for_ext(file_path)
+    fname = os.path.basename(file_path)
+
+    ptype = prov["type"]
+    api_key = prov["api_key"]
+    cur_model = prov.get("model") or ("gemini-2.5-flash" if ptype == "gemini" else ("whisper-large-v3-turbo" if ptype == "groq" else "whisper-1"))
+    ep = prov.get("endpoint") or ""
+    hdrs = prov.get("headers") or {}
+
+    try:
+        return _transcribe_single_attempt(ptype, api_key, cur_model, ep, hdrs, fname, raw_bytes, mime), ""
+    except AIError as first_err:
+        is_blk, blk_reason = is_billing_or_auth_blocker(first_err)
+        if is_blk:
+            raise AIError(blk_reason, status=first_err.status, body=first_err.body, hint="يرجى مراجعة صلاحية المفتاح أو الرصيد لدى المزود.")
+
+        # Self-Heal 1: Discover live models on the same provider
+        log(f"🔧 فشل نموذج الصوت ({cur_model}): {first_err} — بدء الاكتشاف التلقائي للنماذج البديلة...")
+        try:
+            alt_models = discover_stt_models(ptype, api_key, ep)
+        except AIError as disc_err:
+            alt_models = []
+            first_err = disc_err
+
+        for cand_m in alt_models:
+            if cand_m == cur_model:
+                continue
+            try:
+                txt = _transcribe_single_attempt(ptype, api_key, cand_m, "", hdrs, fname, raw_bytes, mime)
+                # Persist healed model automatically!
+                new_cfg = load_config()
+                vcfg = dict(new_cfg.get("voice") or {})
+                vcfg["stt_model"] = cand_m
+                new_cfg["voice"] = vcfg
+                save_config(new_cfg)
+                log(f"✅ تم إصلاح نموذج الصوت تلقائياً إلى: {cand_m}")
+                return txt, f"🔧 _(تم اكتشاف مشكلة في `{cur_model}` وتم الإصلاح والتبديل تلقائياً إلى `{cand_m}`)_"
+            except AIError as e2:
+                is_b2, b2_msg = is_billing_or_auth_blocker(e2)
+                if is_b2:
+                    raise AIError(b2_msg, status=e2.status, body=e2.body, hint="يرجى مراجعة صلاحية المفتاح أو الرصيد لدى المزود.")
+                continue
+
+        # Self-Heal 2: Try fallback saved_providers that support audio
+        for sp in (cfg.get("saved_providers") or []):
+            spt = (sp.get("type") or "").lower()
+            spk = (sp.get("api_key") or "").strip()
+            spep = (sp.get("endpoint") or "").lower()
+            if not spk or spk == api_key:
+                continue
+            if spt == "gemini" or "groq.com" in spep or spt == "openai":
+                alt_t = "groq" if "groq.com" in spep else spt
+                try:
+                    cands = discover_stt_models(alt_t, spk)
+                    for cm in (cands or ["whisper-large-v3-turbo"]):
+                        txt = _transcribe_single_attempt(alt_t, spk, cm, "", {}, fname, raw_bytes, mime)
+                        return txt, f"🔄 _(تم التحويل تلقائياً إلى المزود البديل `{alt_t}/{cm}`)_"
+                except Exception:
+                    continue
+
+        raise first_err
 
 def clean_text_for_tts(text):
     t = re.sub(r"```[\s\S]*?```", " (تم إرفاق كود في الرسالة النصية) ", text or "")
@@ -2874,9 +3023,17 @@ def ensure_call_server():
                     for p in ([cfg.get("active_provider")] + (cfg.get("saved_providers") or [])):
                         if p and p.get("type") == "gemini" and p.get("api_key"):
                             gkey = p["api_key"]; break
+                live_m = "gemini-2.5-flash-native-audio-preview-12-2025"
+                if gkey:
+                    try:
+                        _, live_cands = discover_gemini_models(gkey)
+                        if live_cands:
+                            live_m = live_cands[0]
+                    except Exception:
+                        pass
                 payload = {
                     "gemini_key": gkey,
-                    "live_model": "gemini-2.5-flash-native-audio-preview-12-2025",
+                    "live_model": live_m,
                     "system_prompt": build_system_prompt(cfg, role=cfg.get("role_mode", "general"), with_tools=False),
                 }
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -3856,9 +4013,17 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
             vcfg["stt_provider"] = sp
             vcfg["stt_api_key"] = t
             if data.get("stt_endpoint"): vcfg["stt_endpoint"] = data["stt_endpoint"]
-            vcfg["stt_model"] = {"gemini": "gemini-2.5-flash", "groq": "whisper-large-v3-turbo", "openai": "whisper-1"}.get(sp, "whisper-1")
+            chosen_m = {"gemini": "gemini-2.5-flash", "groq": "whisper-large-v3-turbo", "openai": "whisper-1"}.get(sp, "whisper-1")
+            try:
+                cands = discover_stt_models(sp, t, vcfg.get("stt_endpoint") or "")
+                if cands:
+                    chosen_m = cands[0]
+            except AIError as e:
+                send_text_msg(target, format_user_error("فشل التحقق من مفتاح الصوت", e), live=False)
+                return True
+            vcfg["stt_model"] = chosen_m
             cfg["voice"] = vcfg; save_config(cfg)
-            send_text_msg(target, f"🎉 تم ربط الصوت بنجاح عبر `{sp}` (`{vcfg['stt_model']}`)! جرّب إرسال رسالة صوتية أو `/call` الآن 🎙️", live=False)
+            send_text_msg(target, f"🎉 تم ربط واكتشاف أفضل نموذج صوتي متاح عبر `{sp}` (`{chosen_m}`)! جرّب إرسال رسالة صوتية أو `/call` الآن 🎙️", live=False)
             return True
 
     return False
@@ -3918,9 +4083,20 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         if sub in ("gemini", "groq", "openai") and len(vargs) >= 2:
             vcfg["stt_provider"] = sub
             vcfg["stt_api_key"] = vargs[1]
-            vcfg["stt_model"] = vargs[2] if len(vargs) > 2 else {"gemini": "gemini-2.5-flash", "groq": "whisper-large-v3-turbo", "openai": "whisper-1"}[sub]
+            if len(vargs) > 2:
+                vcfg["stt_model"] = vargs[2]
+            else:
+                chosen_m = {"gemini": "gemini-2.5-flash", "groq": "whisper-large-v3-turbo", "openai": "whisper-1"}[sub]
+                try:
+                    cands = discover_stt_models(sub, vargs[1])
+                    if cands:
+                        chosen_m = cands[0]
+                except AIError as e:
+                    send_text_msg(target, format_user_error("فشل التحقق من مفتاح الصوت", e), live=False)
+                    return True
+                vcfg["stt_model"] = chosen_m
             cfg["voice"] = vcfg; save_config(cfg)
-            send_text_msg(target, f"✅ تم ضبط الصوت على `{sub}` (`{vcfg['stt_model']}`).", live=False)
+            send_text_msg(target, f"✅ تم ضبط الصوت واكتشاف النموذج المتاح تلقائياً: `{sub}` (`{vcfg['stt_model']}`).", live=False)
             return True
         if sub == "tts" and len(vargs) >= 2:
             vcfg["tts_provider"] = vargs[1].lower()
@@ -4599,10 +4775,13 @@ def handle_incoming_audio(target, item_id, text, full_path, file_name, mtype):
     cfg = load_config()
     react_msg(target, item_id, "👂", add=True)
     try:
-        transcript = transcribe_audio_file(full_path, cfg)
+        transcript, heal_note = transcribe_audio_file(full_path, cfg)
         react_msg(target, item_id, "👂", add=False)
         combined_text = f"{transcript}\n({text})".strip() if text else transcript
-        send_text_msg(target, f"🎤 _سمعتُ منك:_ «{transcript}»", live=False)
+        heard_msg = f"🎤 _سمعتُ منك:_ «{transcript}»"
+        if heal_note:
+            heard_msg += f"\n{heal_note}"
+        send_text_msg(target, heard_msg, live=False)
         run_ai_job(target, item_id, combined_text, from_voice=True)
     except Exception as e:
         react_msg(target, item_id, "👂", add=False)
