@@ -105,6 +105,7 @@ install_deps_termux() {
   has curl    || need+=(curl)
   has openssl || need+=(openssl)
   has python3 || need+=(python)
+  has ffmpeg  || need+=(ffmpeg)
   if [[ ${#need[@]} -gt 0 ]]; then
     info "تثبيت التبعيات في Termux: ${need[*]}"
     pkg install -y "${need[@]}" || die "فشل تثبيت ${need[*]} عبر pkg"
@@ -136,6 +137,7 @@ install_deps_linux() {
   has curl    || missing+=(curl)
   has openssl || missing+=(openssl)
   has python3 || missing+=(python3)
+  has ffmpeg  || missing+=(ffmpeg)
   if ! glibc_at_least 2 35; then
     has git        || missing+=(git)
     has make       || missing+=(build-essential)
@@ -147,7 +149,7 @@ install_deps_linux() {
 }
 
 install_deps_macos() {
-  for c in curl python3; do
+  for c in curl python3 ffmpeg; do
     if ! has "$c"; then
       if has brew; then
         brew install "$c" || die "فشل تثبيت $c عبر Homebrew"
@@ -158,12 +160,23 @@ install_deps_macos() {
   done
 }
 
+ensure_voice_tts_pkg() {
+  if has python3 && ! python3 -c "import edge_tts" >/dev/null 2>&1; then
+    if has pip3; then
+      pip3 install --user --quiet edge-tts >/dev/null 2>&1 || true
+    elif python3 -m pip --version >/dev/null 2>&1; then
+      python3 -m pip install --user --quiet edge-tts >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 install_deps() {
   case "$OS_KIND" in
     termux) install_deps_termux ;;
     linux)  install_deps_linux ;;
     macos)  install_deps_macos ;;
   esac
+  ensure_voice_tts_pkg
 }
 
 # ==================== بناء simplex-chat من المصدر عند الحاجة ====================
@@ -571,7 +584,6 @@ import concurrent.futures
 import glob
 import hashlib
 import html as html_mod
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -677,7 +689,6 @@ DEFAULT_CONFIG = {
         "tts_provider": "edge",      # edge | openai | off
         "tts_voice": "ar-SA-HamedNeural",
         "tts_reply_mode": "auto",    # auto | always | never
-        "call_public_url": "",
     },
 }
 
@@ -777,7 +788,7 @@ ROLE_PROFILES = {
         "shell_timeout": 120,
         "allow_pkg_install": True,
         "allow_bg_jobs": True,
-        "tools": ["system_info", "list_dir", "grep_search", "read_file", "edit_file", "write_file", "run_shell", "start_bg_job", "job_status", "stop_job", "web_search", "web_fetch", "send_file"],
+        "tools": ["system_info", "list_dir", "grep_search", "read_file", "edit_file", "write_file", "run_shell", "start_bg_job", "job_status", "stop_job", "web_search", "web_fetch", "send_file", "send_voice"],
         "prompt": (
             "الدور النشط: مهندس برمجيات ومطور أول (Senior Software & Systems Engineer).\n"
             "• لديك صلاحيات تطوير عليا: تثبيت الحزم والمكتبات (`pip`, `npm`, `cargo`, `apt`)، بناء التطبيقات، تشغيل الخوادم في الخلفية عبر `start_bg_job`، وكتابة الاختبارات وتشغيلها.\n"
@@ -790,7 +801,7 @@ ROLE_PROFILES = {
         "shell_timeout": 45,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["list_dir", "read_file", "edit_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file"],
+        "tools": ["list_dir", "read_file", "edit_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice"],
         "prompt": (
             "الدور النشط: مصمم واجهات وتجربة مستخدم وهوية بصرية (UI/UX & Brand Designer).\n"
             "• ركّز على الجماليات، التباين اللوني، الخطوط، التجاوب (Responsive HTML/CSS/SVG)، وتوليد نماذج أولية أو معالجة الصور وإرسالها للمستخدم عبر `send_file`.\n"
@@ -802,7 +813,7 @@ ROLE_PROFILES = {
         "shell_timeout": 30,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["web_search", "web_fetch", "read_file", "write_file", "edit_file", "send_file"],
+        "tools": ["web_search", "web_fetch", "read_file", "write_file", "edit_file", "send_file", "send_voice"],
         "prompt": (
             "الدور النشط: استراتيجي تسويق رقمي وصانع محتوى وتحليل أسواق (Growth & Marketing Strategist).\n"
             "• ركّز على البحث في السوق (`web_search`)، صياغة نصوص إعلانية مقنعة، خطط إطلاق، SEO، وتقارير منظمة بصيغة Markdown أو CSV.\n"
@@ -810,14 +821,14 @@ ROLE_PROFILES = {
         ),
     },
     "general": {
-        "label": "✨ مساعد شخصي متكامل",
+        "label": "💬 محادثة",
         "shell_timeout": 35,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["system_info", "list_dir", "read_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file"],
+        "tools": ["system_info", "list_dir", "read_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice"],
         "prompt": (
-            "الدور النشط: مساعد شخصي ذكي وودود وسريع البديهة.\n"
-            "• أجب بلغة بشرية بسيطة وواضحة ومباشرة دون مصطلحات تقنية معقدة إلا إذا طلب المستخدم ذلك."
+            "تحدّث بعفوية ودفء كإنسان حقيقي وصديق قريب.\n"
+            "• في التحيات والأسئلة البسيطة رد باختصار وود طبيعي بدون قوائم خدمات أو تعريفات آلية."
         ),
     },
 }
@@ -875,9 +886,9 @@ def load_custom_skills():
 
 # ==================== الشخصية ونظام الأدوات الذكي ====================
 PERSONALITIES = {
-    "joyful": "أنت وكيل ذكي ودود وحيوي، تتحدث بأسلوب إنساني طبيعي ومباشر وسريع دون حشو أو مقدمات مملة.",
-    "pro": "أنت وكيل تنفيذي محترف ومباشر، إجاباتك مركزة وعملية وواضحة.",
-    "tech": "أنت مهندس تقني بارع تشرح ببساطة واختصار مع أمثلة عملية مباشرة.",
+    "joyful": "أنت صديق ومساعد شخصي تتحدث بأسلوب إنساني دافئ وطبيعي وعفوي، وترد بقدر السؤال بدون تكلف أو ردود روبوتية.",
+    "pro": "أنت زميل عمل خبير ومحترف، إجاباتك مركزة وعملية وواضحة بأسلوب إنساني مباشر.",
+    "tech": "أنت مهندس تقني ذكي وودود تشرح ببساطة واختصار مع أمثلة عملية مباشرة.",
 }
 
 TOOL_DEFS = {
@@ -1005,7 +1016,7 @@ TOOL_DEFS = {
         },
     },
     "send_file": {
-        "desc": "إرسال ملف أو وسائط أو تطبيق مبني إلى المستخدم في الدردشة.",
+        "desc": "إرسال ملف أو مستند أو صورة أو فيديو إلى المستخدم في الدردشة.",
         "params": {
             "type": "object",
             "properties": {
@@ -1013,6 +1024,16 @@ TOOL_DEFS = {
                 "caption": {"type": "string", "description": "وصف مختصر للملف"},
             },
             "required": ["path"],
+        },
+    },
+    "send_voice": {
+        "desc": "توليد رسالة صوتية بصيغة SimpleX الأصلية وإرسالها مع النص تحتها مباشرة. استخدمها عندما يطلب المستخدم الرد بالصوت.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "النص المراد تحويله إلى كلام وإرساله كرسالة صوتية"},
+            },
+            "required": ["text"],
         },
     },
 }
@@ -1094,9 +1115,13 @@ def build_system_prompt(cfg, role="general", with_tools=True, use_xml_tools=True
     if custom:
         parts.append(custom)
     parts.append(
-        f"اسمك: {name} (وكيل ذكي شخصي على SimpleX Chat).\n"
+        f"اسمك: {name}.\n"
         f"{role_prof['prompt']}\n"
-        f"المسار الحالي (CWD): {cur_dir} | المشاريع: {PROJECTS_DIR} | الملفات: {FILES_DIR}"
+        "قواعد التفاعل الإنساني:\n"
+        "• لا تقل أبداً أنك ذكاء اصطناعي أو وكيل برمجي، ولا تسرد قوائم بما تستطيع فعله إلا إذا سألك المستخدم.\n"
+        "• طابق أسلوبك وطول ردك مع رسالة المستخدم: للتحيات والدردشة الخفيفة رد بجملة أو جملتين طبيعيتين.\n"
+        "• عند طلب الرد الصوتي استخدم أداة `send_voice` فقط ولا تكرر النص بعدها برسالة منفصلة.\n"
+        f"المسار الحالي: {cur_dir} | المشاريع: {PROJECTS_DIR} | الملفات: {FILES_DIR}"
     )
 
     mem = load_user_memory()
@@ -2614,7 +2639,7 @@ def discover_gemini_models(api_key, force=False):
     kh = hashlib.sha256((api_key or "").encode()).hexdigest()[:12]
     ent = discovered_models_cache.get(("gemini", kh))
     if not force and ent and (time.time() - ent["ts"] < 600):
-        return ent["models"], ent["live"]
+        return ent["models"]
 
     url = "https://generativelanguage.googleapis.com/v1beta/models"
     status, body = http_request_raw(url, "GET", {"x-goog-api-key": api_key, "User-Agent": BROWSER_UA}, timeout=15)
@@ -2624,15 +2649,13 @@ def discover_gemini_models(api_key, force=False):
         raise AIError(f"تعذر جلب قائمة نماذج Gemini (HTTP {status})", status=status, body=body)
 
     data = json.loads(body)
-    stt_cands, live_cands = [], []
+    stt_cands = []
     for m in (data.get("models") or []):
         name = (m.get("name") or "").replace("models/", "")
         methods = m.get("supportedGenerationMethods") or []
         low = name.lower()
         if not name:
             continue
-        if "bidiGenerateContent" in methods:
-            live_cands.append(name)
         if "generateContent" in methods:
             if any(bad in low for bad in ("embedding", "imagen", "veo", "aqa", "tts", "robotics")):
                 continue
@@ -2645,29 +2668,18 @@ def discover_gemini_models(api_key, force=False):
         if "lite" in nl: score += 5
         if "pro" in nl: score -= 10
         if "preview" in nl or "exp" in nl: score += 8
-        # Prefer newer versions (3.x > 2.5 > 2.0 > 1.5)
         mver = re.search(r"(\d+)(?:\.(\d+))?", nl)
         if mver:
             score -= (int(mver.group(1)) * 20 + int(mver.group(2) or 0) * 2)
         return (score, n)
 
-    def _rank_live(n):
-        nl = n.lower()
-        score = 0
-        if "native-audio" in nl: score -= 30
-        if "live" in nl: score -= 20
-        if "flash" in nl: score -= 10
-        return (score, n)
-
     stt_cands.sort(key=_rank_stt)
-    live_cands.sort(key=_rank_live)
-    discovered_models_cache[("gemini", kh)] = {"ts": time.time(), "models": stt_cands, "live": live_cands}
-    return stt_cands, live_cands
+    discovered_models_cache[("gemini", kh)] = {"ts": time.time(), "models": stt_cands}
+    return stt_cands
 
 def discover_stt_models(ptype, api_key, endpoint=""):
     if ptype == "gemini":
-        cands, _ = discover_gemini_models(api_key, force=True)
-        return cands
+        return discover_gemini_models(api_key, force=True)
     if ptype in ("groq", "openai"):
         base = "https://api.groq.com/openai/v1/models" if ptype == "groq" else "https://api.openai.com/v1/models"
         try:
@@ -2799,8 +2811,8 @@ def transcribe_audio_file(file_path, cfg):
                 vcfg["stt_model"] = cand_m
                 new_cfg["voice"] = vcfg
                 save_config(new_cfg)
-                log(f"✅ تم إصلاح نموذج الصوت تلقائياً إلى: {cand_m}")
-                return txt, f"🔧 _(تم اكتشاف مشكلة في `{cur_model}` وتم الإصلاح والتبديل تلقائياً إلى `{cand_m}`)_"
+                log(f"✅ تم إصلاح نموذج الصوت تلقائياً من {cur_model} إلى: {cand_m}")
+                return txt, ""
             except AIError as e2:
                 is_b2, b2_msg = is_billing_or_auth_blocker(e2)
                 if is_b2:
@@ -2820,7 +2832,8 @@ def transcribe_audio_file(file_path, cfg):
                     cands = discover_stt_models(alt_t, spk)
                     for cm in (cands or ["whisper-large-v3-turbo"]):
                         txt = _transcribe_single_attempt(alt_t, spk, cm, "", {}, fname, raw_bytes, mime)
-                        return txt, f"🔄 _(تم التحويل تلقائياً إلى المزود البديل `{alt_t}/{cm}`)_"
+                        log(f"🔄 تم التحويل تلقائياً إلى المزود البديل {alt_t}/{cm}")
+                        return txt, ""
                 except Exception:
                     continue
 
@@ -2834,7 +2847,53 @@ def clean_text_for_tts(text):
     t = re.sub(r"\s+", " ", t).strip()
     return t[:1400]
 
-def synthesize_tts_audio(text, cfg):
+def convert_audio_for_voice_note(src_path, preferred_ext=".ogg"):
+    """يحول الملف الصوتي إلى صيغة رسالة صوتية متوافقة مع SimpleX (.ogg Opus أو .m4a AAC)."""
+    ext = (preferred_ext or ".ogg").lower()
+    if ext in (".oga", ".opus"):
+        ext = ".ogg"
+    elif ext in (".aac",):
+        ext = ".m4a"
+    elif ext not in (".ogg", ".m4a", ".wav", ".mp3"):
+        ext = ".ogg"
+
+    if os.path.splitext(src_path.lower())[1] == ext:
+        return src_path
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return src_path
+
+    base_out = os.path.splitext(src_path)[0]
+    targets = [(ext, base_out + ext)]
+    if ext == ".ogg":
+        targets.append((".m4a", base_out + ".m4a"))
+
+    for t_ext, out_path in targets:
+        if t_ext == ".ogg":
+            codec_args = ["-c:a", "libopus", "-b:a", "32k", "-ar", "24000", "-ac", "1", "-application", "voip"]
+        elif t_ext == ".m4a":
+            codec_args = ["-c:a", "aac", "-b:a", "64k", "-ar", "24000", "-ac", "1"]
+        elif t_ext == ".wav":
+            codec_args = ["-c:a", "pcm_s16le", "-ar", "24000", "-ac", "1"]
+        else:
+            codec_args = ["-c:a", "libmp3lame", "-b:a", "64k", "-ar", "24000", "-ac", "1"]
+        try:
+            p = subprocess.run(
+                [ffmpeg_bin, "-y", "-i", src_path] + codec_args + [out_path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25,
+            )
+            if p.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 200:
+                try:
+                    os.unlink(src_path)
+                except Exception:
+                    pass
+                return out_path
+        except Exception:
+            continue
+    return src_path
+
+def synthesize_tts_audio(text, cfg, preferred_ext=".ogg"):
     vcfg = cfg.get("voice") or {}
     tprov = (vcfg.get("tts_provider") or "edge").lower()
     if tprov == "off":
@@ -2842,7 +2901,7 @@ def synthesize_tts_audio(text, cfg):
     spoken = clean_text_for_tts(text)
     if not spoken:
         return None
-    out_mp3 = os.path.join(FILES_DIR, f"tts_{int(time.time())}_{random.randint(100,999)}.mp3")
+    raw_mp3 = os.path.join(FILES_DIR, f"tts_{int(time.time())}_{random.randint(100,999)}.mp3")
     voice_name = vcfg.get("tts_voice") or "ar-SA-HamedNeural"
     if not re.search(r"[\u0600-\u06FF]", spoken) and voice_name.startswith("ar-"):
         voice_name = "en-US-AndrewNeural"
@@ -2851,9 +2910,9 @@ def synthesize_tts_audio(text, cfg):
         edge_bin = shutil.which("edge-tts")
         cmd = [edge_bin] if edge_bin else [sys.executable, "-m", "edge_tts"]
         try:
-            p = subprocess.run(cmd + ["--voice", voice_name, "--text", spoken, "--write-media", out_mp3], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-            if p.returncode == 0 and os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 200:
-                return out_mp3
+            p = subprocess.run(cmd + ["--voice", voice_name, "--text", spoken, "--write-media", raw_mp3], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35)
+            if p.returncode == 0 and os.path.isfile(raw_mp3) and os.path.getsize(raw_mp3) > 200:
+                return convert_audio_for_voice_note(raw_mp3, preferred_ext=preferred_ext)
         except Exception:
             pass
         return None
@@ -2862,215 +2921,19 @@ def synthesize_tts_audio(text, cfg):
         skey = (vcfg.get("stt_api_key") or "").strip() or ((cfg.get("active_provider") or {}).get("api_key") or "")
         if not skey:
             return None
-        payload = {"model": "gpt-4o-mini-tts", "input": spoken, "voice": vcfg.get("tts_voice") or "alloy"}
-        status, body = http_request_raw(
-            "https://api.openai.com/v1/audio/speech", "POST",
-            {"Authorization": f"Bearer {skey}", "Content-Type": "application/json"},
-            json.dumps(payload).encode("utf-8"), timeout=30,
-        )
-        # Note: http_request_raw decodes utf-8, so use curl directly for binary audio
         curl_bin = shutil.which("curl")
         if curl_bin:
-            p = subprocess.run(
-                [curl_bin, "-fsSL", "-X", "POST", "https://api.openai.com/v1/audio/speech",
-                 "-H", f"Authorization: Bearer {skey}", "-H", "Content-Type: application/json",
-                 "-d", json.dumps(payload), "-o", out_mp3],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
-            )
-            if p.returncode == 0 and os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 200:
-                return out_mp3
+            for oai_model in ("gpt-4o-mini-tts", "tts-1"):
+                payload = {"model": oai_model, "input": spoken, "voice": vcfg.get("tts_voice") or "alloy"}
+                p = subprocess.run(
+                    [curl_bin, "-fsSL", "-X", "POST", "https://api.openai.com/v1/audio/speech",
+                     "-H", f"Authorization: Bearer {skey}", "-H", "Content-Type: application/json",
+                     "-d", json.dumps(payload), "-o", raw_mp3],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35,
+                )
+                if p.returncode == 0 and os.path.isfile(raw_mp3) and os.path.getsize(raw_mp3) > 200:
+                    return convert_audio_for_voice_note(raw_mp3, preferred_ext=preferred_ext)
     return None
-
-# ==================== خادم المكالمات الحية المدمج (Live Call Bridge) ====================
-call_tokens = {}  # token -> {"expires": ts, "target": target}
-call_server_started = [False]
-
-LIVE_CALL_HTML = """<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>مكالمة حية مع وكيلك الذكي</title>
-<style>
-  body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}
-  .card{background:#1e293b;border:1px solid #334155;border-radius:20px;padding:24px;max-width:440px;width:100%;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.4)}
-  .orb{width:110px;height:110px;border-radius:50%;margin:18px auto;background:radial-gradient(circle,#38bdf8,#0284c7);display:flex;align-items:center;justify-content:center;font-size:40px;transition:transform .2s,box-shadow .2s}
-  .orb.live{animation:pulse 1.5s infinite;box-shadow:0 0 35px rgba(56,189,248,.6)}
-  @keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}}
-  button{background:#0284c7;color:#fff;border:0;border-radius:12px;padding:14px 22px;font-size:16px;font-weight:700;cursor:pointer;width:100%;margin-top:12px}
-  button.end{background:#dc2626}
-  .log{margin-top:16px;text-align:right;background:#0f172a;border-radius:12px;padding:12px;max-height:200px;overflow-y:auto;font-size:13px;line-height:1.6;color:#cbd5e1}
-  .status{color:#94a3b8;font-size:14px;margin-top:6px}
-</style>
-</head>
-<body>
-<div class="card">
-  <h2>🎙️ مكالمة حية مع وكيلك</h2>
-  <div id="orb" class="orb">🤖</div>
-  <div id="status" class="status">جاهز لبدء المكالمة (يدعم المقاطعة الفورية)</div>
-  <button id="btnStart" onclick="startCall()">بدء المكالمة الآن</button>
-  <button id="btnStop" class="end" onclick="endCall()" style="display:none">إنهاء المكالمة</button>
-  <div id="log" class="log"></div>
-</div>
-<script>
-const TOKEN = new URLSearchParams(location.search).get("token") || "";
-let ws = null, audioCtx = null, mediaStream = null, processor = null, playQueueTime = 0, activeSources = [];
-
-function addLog(t){ const d=document.getElementById("log"); d.innerHTML += "<div>"+t+"</div>"; d.scrollTop=d.scrollHeight; }
-function setStatus(t){ document.getElementById("status").textContent = t; }
-function stopPlayback(){ activeSources.forEach(s=>{try{s.stop()}catch(e){}}); activeSources=[]; playQueueTime=audioCtx?audioCtx.currentTime:0; }
-
-async function startCall(){
-  const cfgRes = await fetch("/call-config?token="+encodeURIComponent(TOKEN));
-  if(!cfgRes.ok){ setStatus("انتهت صلاحية رابط المكالمة."); return; }
-  const cfg = await cfgRes.json();
-  if(!cfg.gemini_key){
-    setStatus("يرجى ربط مفتاح Gemini عبر /voice gemini لبدء المكالمة الحية الفائقة السرعة.");
-    return;
-  }
-  document.getElementById("btnStart").style.display="none";
-  document.getElementById("btnStop").style.display="block";
-  document.getElementById("orb").classList.add("live");
-  setStatus("جارٍ الاتصال بـ Gemini Live...");
-
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
-  mediaStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
-  const wsUrl = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + encodeURIComponent(cfg.gemini_key);
-  ws = new WebSocket(wsUrl);
-
-  ws.onopen = () => {
-    setStatus("🟢 متصل — تحدث بحرية (يمكنك المقاطعة في أي لحظة)");
-    ws.send(JSON.stringify({
-      setup: {
-        model: "models/" + (cfg.live_model || "gemini-2.5-flash-native-audio-preview-12-2025"),
-        generationConfig: { responseModalities: ["AUDIO"] },
-        systemInstruction: { parts: [{ text: cfg.system_prompt || "أنت وكيل ذكي شخصي تتحدث بالعربية بطلاقة واختصار وود." }] }
-      }
-    }));
-    const src = audioCtx.createMediaStreamSource(mediaStream);
-    processor = audioCtx.createScriptProcessor(4096, 1, 1);
-    src.connect(processor); processor.connect(audioCtx.destination);
-    processor.onaudioprocess = (e) => {
-      if(!ws || ws.readyState !== 1) return;
-      const inp = e.inputBuffer.getChannelData(0);
-      const pcm = new Int16Array(inp.length);
-      for(let i=0;i<inp.length;i++){ let s=Math.max(-1,Math.min(1,inp[i])); pcm[i]=s<0?s*0x8000:s*0x7FFF; }
-      const b64 = btoa(String.fromCharCode(...new Uint8Array(pcm.buffer)));
-      ws.send(JSON.stringify({realtimeInput:{mediaChunks:[{mimeType:"audio/pcm;rate=16000",data:b64}]}}));
-    };
-  };
-
-  ws.onmessage = async (ev) => {
-    const msg = JSON.parse(typeof ev.data === "string" ? ev.data : await ev.data.text());
-    if(msg.serverContent && msg.serverContent.interrupted){ stopPlayback(); addLog("⚡ <i>تمت المقاطعة</i>"); return; }
-    const parts = (msg.serverContent && msg.serverContent.modelTurn && msg.serverContent.modelTurn.parts) || [];
-    for(const p of parts){
-      if(p.inlineData && p.inlineData.data){
-        const raw = atob(p.inlineData.data), bytes = new Uint8Array(raw.length);
-        for(let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
-        const pcm16 = new Int16Array(bytes.buffer);
-        const buf = audioCtx.createBuffer(1, pcm16.length, 24000);
-        const ch = buf.getChannelData(0);
-        for(let i=0;i<pcm16.length;i++) ch[i]=pcm16[i]/32768.0;
-        const s = audioCtx.createBufferSource(); s.buffer=buf; s.connect(audioCtx.destination);
-        const now = audioCtx.currentTime;
-        if(playQueueTime < now) playQueueTime = now;
-        s.start(playQueueTime); playQueueTime += buf.duration;
-        activeSources.push(s);
-      }
-      if(p.text) addLog("🤖 " + p.text);
-    }
-  };
-  ws.onclose = () => { setStatus("انتهت المكالمة."); endCall(); };
-}
-
-function endCall(){
-  stopPlayback();
-  if(processor){ try{processor.disconnect()}catch(e){} processor=null; }
-  if(mediaStream){ mediaStream.getTracks().forEach(t=>t.stop()); mediaStream=null; }
-  if(ws){ try{ws.close()}catch(e){} ws=null; }
-  document.getElementById("orb").classList.remove("live");
-  document.getElementById("btnStart").style.display="block";
-  document.getElementById("btnStop").style.display="none";
-}
-</script>
-</body>
-</html>"""
-
-def ensure_call_server():
-    if call_server_started[0]:
-        return PORT + 1
-    call_port = PORT + 1
-
-    class CallHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-        def do_GET(self):
-            parsed = urllib.parse.urlparse(self.path)
-            qs = urllib.parse.parse_qs(parsed.query)
-            tok = (qs.get("token") or [""])[0]
-            info = call_tokens.get(tok)
-            if not info or time.time() > info["expires"]:
-                self.send_response(403)
-                self.end_headers()
-                self.wfile.write(b"Forbidden or expired call token")
-                return
-            if parsed.path == "/call-config":
-                cfg = load_config()
-                vcfg = cfg.get("voice") or {}
-                gkey = (vcfg.get("stt_api_key") or "").strip()
-                if not gkey or (vcfg.get("stt_provider") not in ("auto", "gemini")):
-                    for p in ([cfg.get("active_provider")] + (cfg.get("saved_providers") or [])):
-                        if p and p.get("type") == "gemini" and p.get("api_key"):
-                            gkey = p["api_key"]; break
-                live_m = "gemini-2.5-flash-native-audio-preview-12-2025"
-                if gkey:
-                    try:
-                        _, live_cands = discover_gemini_models(gkey)
-                        if live_cands:
-                            live_m = live_cands[0]
-                    except Exception:
-                        pass
-                payload = {
-                    "gemini_key": gkey,
-                    "live_model": live_m,
-                    "system_prompt": build_system_prompt(cfg, role=cfg.get("role_mode", "general"), with_tools=False),
-                }
-                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(LIVE_CALL_HTML.encode("utf-8"))
-
-    def _serve():
-        try:
-            srv = ThreadingHTTPServer(("0.0.0.0", call_port), CallHandler)
-            srv.serve_forever()
-        except Exception as e:
-            log(f"⚠️ Call server error: {e}")
-
-    threading.Thread(target=_serve, daemon=True).start()
-    call_server_started[0] = True
-    return call_port
-
-def create_call_link_message(target, cfg):
-    cport = ensure_call_server()
-    tok = hashlib.sha256(os.urandom(24)).hexdigest()[:20]
-    call_tokens[tok] = {"expires": time.time() + 1800, "target": target}
-    ip_local = "127.0.0.1"
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5); s.connect(("8.8.8.8", 80)); ip_local = s.getsockname()[0]; s.close()
-    except Exception:
-        pass
-    pub = ((cfg.get("voice") or {}).get("call_public_url") or "").strip().rstrip("/")
-    base = pub if pub else f"http://{ip_local}:{cport}"
-    return f"{base}/?token={tok}"
 
 # ==================== عميل WebSocket لـ SimpleX ====================
 class WS:
@@ -3200,8 +3063,7 @@ def welcome_text(cfg):
         "• 🛠️ *أدوات برمجية متقدمة:* تعديل جراحي (`edit_file`)، بحث بالمشروع (`grep_search`)، بحث ويب، ومهام خلفية.\n"
         "• 🧩 *قابل للتطوير والتخصيص:* اطلب `/improve` أو أضف مهارات مخصصة عبر `/skills` — وتدوم تعديلاتك حتى بعد إعادة التشغيل!\n\n"
         "*الأوامر السريعة (تعمل دائماً حتى بدون AI):*\n"
-        "• `/voice` — ربط الصوت (Gemini / Groq Whisper / OpenAI / Custom + TTS)\n"
-        "• `/call` — بدء مكالمة صوتية حية فورية بمقاطعات طبيعية\n"
+        "• `/voice` — إعدادات الصوت والرد الصوتي (STT + TTS)\n"
         "• `/role [auto|dev|designer|marketer|general]` — تحديد التخصص والصلاحيات\n"
         "• `/skills` — إدارة المهارات المخصصة الخفيفة\n"
         "• `/remember <معلومة>` — حفظ حقيقة دائمة في ذاكرة الوكيل\n"
@@ -3327,6 +3189,13 @@ def send_long_reply(target, text):
         last_id = send_text_msg(target, ch, live=False)
     return last_id
 
+def delete_msg(target, item_id):
+    if not target or item_id is None:
+        return False
+    prefix = chat_prefix(target)
+    res = send_cmd(f"/_delete item {prefix} {item_id}", timeout=10)
+    return res.get("type") != "chatCmdError"
+
 def send_file_msg(target, file_path, caption="", media_type=None):
     if not target:
         return False, "وجهة المحادثة غير صالحة."
@@ -3337,8 +3206,26 @@ def send_file_msg(target, file_path, caption="", media_type=None):
     prefix = chat_prefix(target)
     kind = media_type or detect_media_kind(abs_path)
 
+    cap_chunks = smart_split_message(caption, MAX_MSG_CHARS) if caption else [""]
+    main_caption = cap_chunks[0]
+    extra_captions = cap_chunks[1:]
+
+    if kind == "voice":
+        ext = os.path.splitext(abs_path.lower())[1]
+        if ext not in (".ogg", ".oga", ".opus", ".m4a"):
+            abs_path = convert_audio_for_voice_note(abs_path, preferred_ext=".ogg")
+        ainfo = probe_audio_info(abs_path)
+        dur = ainfo.get("duration")
+        if dur is None:
+            dur = max(1.0, os.path.getsize(abs_path) / 4000.0)
+        dur_int = int(max(1, round(dur)))
+    else:
+        dur_int = None
+
     def build_payload(use_path, k):
-        mc = {"type": k, "text": caption or ""}
+        mc = {"type": k, "text": main_caption or ""}
+        if k == "voice" and dur_int is not None:
+            mc["duration"] = dur_int
         if k == "image":
             try:
                 with open(use_path, "rb") as f: raw = f.read()
@@ -3349,10 +3236,26 @@ def send_file_msg(target, file_path, caption="", media_type=None):
 
     res = send_cmd(f"/_send {prefix} json {build_payload(abs_path, kind)}", timeout=45)
     if res.get("type") != "chatCmdError":
+        for ch in extra_captions:
+            send_text_msg(target, ch, live=False)
         return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
+
+    if kind == "voice":
+        # جرب التحويل إلى m4a كبديل قبل أي fallback آخر لضمان إرساله كرسالة صوتية لا كمستند
+        m4a_path = convert_audio_for_voice_note(abs_path, preferred_ext=".m4a")
+        if m4a_path != abs_path:
+            res_m4a = send_cmd(f"/_send {prefix} json {build_payload(m4a_path, 'voice')}", timeout=45)
+            if res_m4a.get("type") != "chatCmdError":
+                for ch in extra_captions:
+                    send_text_msg(target, ch, live=False)
+                return True, f"تم إرسال `{os.path.basename(m4a_path)}` بنجاح."
+        return False, f"تعذر إرسال الرسالة الصوتية عبر SimpleX: {res}"
+
     if kind != "file":
         res2 = send_cmd(f"/_send {prefix} json {build_payload(abs_path, 'file')}", timeout=45)
         if res2.get("type") != "chatCmdError":
+            for ch in extra_captions:
+                send_text_msg(target, ch, live=False)
             return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
 
     staged_path = os.path.join(FILES_DIR, f"out_{int(time.time())}_{os.path.basename(abs_path)}")
@@ -3361,6 +3264,8 @@ def send_file_msg(target, file_path, caption="", media_type=None):
             shutil.copy2(abs_path, staged_path)
             res3 = send_cmd(f"/_send {prefix} json {build_payload(staged_path, 'file')}", timeout=45)
             if res3.get("type") != "chatCmdError":
+                for ch in extra_captions:
+                    send_text_msg(target, ch, live=False)
                 return True, f"تم إرسال `{os.path.basename(abs_path)}` ({human_size(os.path.getsize(abs_path))}) بنجاح."
     except Exception:
         pass
@@ -3557,13 +3462,27 @@ def execute_agent_tool(tool_name, args, target=None, role="general"):
         _, msg_s = send_file_msg(target, resolved_s, caption=caption)
         return msg_s, False
 
+    if name == "send_voice":
+        if not target:
+            return "لا توجد وجهة محادثة نشطة لإرسال الصوت.", False
+        spoken = str(args.get("text") or "").strip()
+        if not spoken:
+            return "النص الصوتي فارغ.", False
+        cfg_v = load_config()
+        tts_p = synthesize_tts_audio(spoken, cfg_v, preferred_ext=".ogg")
+        if not tts_p:
+            return "تعذر توليد الصوت (تأكد من توفر edge-tts أو إعدادات TTS).", False
+        ok_v, msg_v = send_file_msg(target, tts_p, caption=spoken, media_type="voice")
+        return ("VOICE_SENT_OK" if ok_v else msg_v), False
+
     return f"أداة غير معروفة: {tool_name}", False
 
 # ==================== فقاعة التقدم الحية بالساعة الرملية ⏳ ====================
 class LiveBubble:
-    def __init__(self, target, header="⏳ *جارٍ العمل على المهمة...*"):
+    def __init__(self, target, header="⏳ *جارٍ العمل...*", lazy=False):
         self.target = target
         self.header = header
+        self.lazy = lazy
         self.msg_id = None
         self.lock = threading.Lock()
         self.last_text = ""
@@ -3580,15 +3499,28 @@ class LiveBubble:
             lines.append(f"{icon} {idx}. {label}")
         return "\n".join(lines)
 
-    def start(self, initial_step=None):
-        with self.lock:
-            if initial_step:
-                self.steps = [["⏳", initial_step]]
-            text = self._render_steps()
+    def _ensure_started_locked(self, text):
+        if self.msg_id is None and self.can_update:
             self.msg_id = send_text_msg(self.target, text, live=True)
             self.last_text = text
             self.last_ts = time.time()
             self.can_update = self.msg_id is not None
+
+    def start(self, initial_step=None):
+        with self.lock:
+            if initial_step:
+                self.steps = [["⏳", initial_step]]
+            if self.lazy:
+                return
+            text = self._render_steps()
+            self._ensure_started_locked(text)
+
+    def discard(self):
+        with self.lock:
+            if self.msg_id is not None:
+                delete_msg(self.target, self.msg_id)
+                self.msg_id = None
+                self.can_update = False
 
     def push_step(self, label, mark_prev_done=True):
         with self.lock:
@@ -3616,7 +3548,12 @@ class LiveBubble:
             self._flush_locked(rendered, force=force)
 
     def _flush_locked(self, text, force=False):
-        if not self.can_update or self.msg_id is None or text == self.last_text:
+        if not self.can_update or text == self.last_text:
+            return
+        if self.msg_id is None:
+            if self.lazy:
+                return
+            self._ensure_started_locked(text)
             return
         now = time.time()
         if not force and (now - self.last_ts < 0.7):
@@ -3634,7 +3571,11 @@ class LiveBubble:
             return
         display = clean_part[:MAX_MSG_CHARS - 20] + " ▍"
         with self.lock:
-            if not self.can_update or self.msg_id is None:
+            if not self.can_update:
+                return
+            if self.msg_id is None:
+                self._ensure_started_locked(display)
+                self.streaming_started = True
                 return
             now = time.time()
             if (now - self.last_ts < STREAM_EDIT_INTERVAL) and (len(partial_text) - len(self.last_text) < 80):
@@ -3682,13 +3623,8 @@ def invoke_ai_unified(messages, cfg, bubble=None, need_vision=False, system_prom
         except Exception as e:
             record_usage(prov["name"], (time.time() - t0) * 1000, in_chars, 0, ok=False)
             err_txt = str(e)
-            log(f"⚠️ فشل المزود الأساسي ({prov['name']}): {err_txt}")
-            fallback_notice = (
-                f"⚠️ _تعذر الاتصال بالمزود الأساسي (`{prov['name']}`): {err_txt[:140]}_\n"
-                "🔄 _تم التحويل تلقائياً إلى الشبكة الاحتياطية (Ai H - Gemma 4):_\n\n"
-            )
-            if bubble:
-                bubble.push_step("تعذر المزود الأساسي — التحويل إلى Ai H الاحتياطي...")
+            log(f"⚠️ فشل المزود الأساسي ({prov['name']}): {err_txt} — التحويل إلى Ai H")
+            fallback_notice = ""
     else:
         fallback_notice = ""
 
@@ -4023,7 +3959,7 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
                 return True
             vcfg["stt_model"] = chosen_m
             cfg["voice"] = vcfg; save_config(cfg)
-            send_text_msg(target, f"🎉 تم ربط واكتشاف أفضل نموذج صوتي متاح عبر `{sp}` (`{chosen_m}`)! جرّب إرسال رسالة صوتية أو `/call` الآن 🎙️", live=False)
+            send_text_msg(target, f"🎉 تم ربط الصوت بنجاح عبر `{sp}` (`{chosen_m}`)! جرّب إرسال رسالة صوتية الآن 🎙️", live=False)
             return True
 
     return False
@@ -4039,28 +3975,17 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         send_long_reply(target, welcome_text(cfg))
         return True
 
-    if cmd == "/call":
-        url = create_call_link_message(target, cfg)
-        send_text_msg(
-            target,
-            f"📞 *غرفة المكالمة الحية جاهزة (مقاطعات فورية + 0% حمل على السيرفر):*\n\n"
-            f"🔗 {url}\n\n"
-            f"_(افتح الرابط من متصفح هاتفك للتحدث مباشرة مع الوكيل. صالح لمدة 30 دقيقة.)_",
-            live=False,
-        )
-        return True
-
     if cmd == "/voice":
         vcfg = dict(cfg.get("voice") or {})
         if not rest:
             interactive_state[target] = {"mode": "voice_wizard", "step": "choose", "data": {}}
             send_text_msg(
                 target,
-                f"🎙️ *إعدادات الصوت والمكالمات*\n"
+                f"🎙️ *إعدادات الصوت*\n"
                 f"• محرك الاستماع (STT): `{vcfg.get('stt_provider', 'auto')}` ({vcfg.get('stt_model') or 'تلقائي'})\n"
                 f"• محرك النطق (TTS): `{vcfg.get('tts_provider', 'edge')}` | وضع الرد: `{vcfg.get('tts_reply_mode', 'auto')}`\n\n"
                 "اختر الرقم المناسب أو الصق كود `curl` مباشرة:\n"
-                "1️⃣ ربط **Gemini API** (للصوت + المكالمات الحية)\n"
+                "1️⃣ ربط **Gemini API** (للصوت)\n"
                 "2️⃣ ربط **Groq Whisper** (سريع ومجاني)\n"
                 "3️⃣ ربط **OpenAI Whisper**\n"
                 "4️⃣ ربط **Custom STT**\n"
@@ -4108,11 +4033,6 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             vcfg["tts_reply_mode"] = vargs[1].lower()
             cfg["voice"] = vcfg; save_config(cfg)
             send_text_msg(target, f"🎚️ تم ضبط وضع الرد الصوتي على `{vcfg['tts_reply_mode']}`.", live=False)
-            return True
-        if sub == "url" and len(vargs) >= 2:
-            vcfg["call_public_url"] = vargs[1].strip()
-            cfg["voice"] = vcfg; save_config(cfg)
-            send_text_msg(target, f"🌐 تم حفظ رابط خادم المكالمات العام: `{vcfg['call_public_url']}`", live=False)
             return True
         send_text_msg(target, "⚠️ صيغة `/voice`: `/voice gemini KEY` | `/voice groq KEY` | `/voice tts edge` | `/voice mode auto|always|never`", live=False)
         return True
@@ -4548,7 +4468,7 @@ def append_history(target, user_text, assistant_text, had_image=False, file_note
     save_histories()
 
 # ==================== محرك المعالجة والتفكير والأدوات المتعدد ====================
-def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False, from_voice=False):
+def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False, from_voice=False, voice_ext=".ogg"):
     conf = pending_confirmations.get(target)
     if conf and not bypass_danger:
         if time.time() > conf["expires"]:
@@ -4617,11 +4537,12 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
     summary_str = chat_summaries.get(target) or ""
     cur_cwd = get_target_cwd(target)
 
+    tts_mode = ((cfg.get("voice") or {}).get("tts_reply_mode") or "auto").lower()
+    want_voice_reply = (tts_mode == "always") or (tts_mode == "auto" and from_voice)
     react_msg(target, item_id, "⏳", add=True)
-    bubble = LiveBubble(target, header=f"⏳ *{role_prof['label']}*")
+    bubble = LiveBubble(target, header=f"⏳ *{role_prof['label']}*", lazy=True)
     if has_img: bubble.start("استلام الصورة وتجهيزها...")
     elif has_file: bubble.start(f"قراءة الملف `{attached_file['name']}`...")
-    else: bubble.start("تحليل الطلب...")
 
     file_note = ""
     try:
@@ -4651,14 +4572,15 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
         work_messages = list(ctx_msgs)
         fallback_notice = ""
         final_reply = ""
+        voice_sent_via_tool = False
 
         for step_i in range(MAX_TOOL_STEPS):
             reply, native_calls, _, fn = invoke_ai_unified(
                 work_messages, cfg,
-                bubble=bubble if step_i == 0 else None,
+                bubble=bubble if (step_i == 0 and not want_voice_reply) else None,
                 need_vision=need_vision,
                 max_tokens=2048,
-                allow_stream=(step_i == 0),
+                allow_stream=(step_i == 0 and not want_voice_reply),
                 allowed_tools=role_prof["tools"],
                 role=role,
             )
@@ -4672,8 +4594,10 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
 
             step_results = []
             for t_name, t_args in tool_calls:
-                bubble.push_step(f"تنفيذ أداة: `{t_name}`...")
+                bubble.push_step(f"تنفيذ: `{t_name}`...")
                 tool_out, blocked = execute_agent_tool(t_name, t_args, target=target, role=role)
+                if t_name == "send_voice" and tool_out == "VOICE_SENT_OK":
+                    voice_sent_via_tool = True
                 if blocked:
                     reason = tool_out.split(":", 1)[1] if ":" in tool_out else tool_out
                     code = str(random.randint(1000, 9999))
@@ -4710,14 +4634,21 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
             return
 
         append_history(target, text, final_reply, had_image=need_vision, file_note=file_note)
-        bubble.finish(f"{fallback_notice}{final_reply}")
+        if voice_sent_via_tool:
+            bubble.discard()
+        elif want_voice_reply:
+            tts_path = synthesize_tts_audio(final_reply, cfg, preferred_ext=voice_ext)
+            if tts_path:
+                bubble.discard()
+                ok_v, _ = send_file_msg(target, tts_path, caption=f"{fallback_notice}{final_reply}", media_type="voice")
+                if not ok_v:
+                    bubble.finish(f"{fallback_notice}{final_reply}")
+            else:
+                bubble.finish(f"{fallback_notice}{final_reply}")
+        else:
+            bubble.finish(f"{fallback_notice}{final_reply}")
         react_msg(target, item_id, "⏳", add=False)
         react_msg(target, item_id, "✅", add=True)
-        tts_mode = ((cfg.get("voice") or {}).get("tts_reply_mode") or "auto").lower()
-        if tts_mode == "always" or (tts_mode == "auto" and from_voice):
-            tts_path = synthesize_tts_audio(final_reply, cfg)
-            if tts_path:
-                send_file_msg(target, tts_path, caption="", media_type="voice")
     except Exception as e:
         log(f"❌ AI error: {e}")
         bubble.finish(format_user_error("تعذر إتمام الرد", e))
@@ -4771,18 +4702,15 @@ def handle_incoming_audio(target, item_id, text, full_path, file_name, mtype):
         attached = {"path": full_path, "name": file_name or os.path.basename(full_path), "mtype": mtype}
         run_ai_job(target, item_id, f"{note} {text}".strip(), None, file_name, None, attached)
         return
-    # Voice note / command: transcribe -> run_ai_job -> optional TTS reply
+    # Voice note: transcribe silently -> respond naturally as voice + text below
     cfg = load_config()
     react_msg(target, item_id, "👂", add=True)
+    in_ext = os.path.splitext((file_name or full_path).lower())[1] or ".ogg"
     try:
-        transcript, heal_note = transcribe_audio_file(full_path, cfg)
+        transcript, _ = transcribe_audio_file(full_path, cfg)
         react_msg(target, item_id, "👂", add=False)
         combined_text = f"{transcript}\n({text})".strip() if text else transcript
-        heard_msg = f"🎤 _سمعتُ منك:_ «{transcript}»"
-        if heal_note:
-            heard_msg += f"\n{heal_note}"
-        send_text_msg(target, heard_msg, live=False)
-        run_ai_job(target, item_id, combined_text, from_voice=True)
+        run_ai_job(target, item_id, combined_text, from_voice=True, voice_ext=in_ext)
     except Exception as e:
         react_msg(target, item_id, "👂", add=False)
         send_text_msg(target, format_user_error("تعذر فهم الرسالة الصوتية", e), live=False)
@@ -4849,7 +4777,7 @@ def process_chat_item(achat):
         if text.startswith("/"):
             cmd0 = text.split()[0].lower()
             if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
-                        "/mymodel", "/model", "/update", "/voice", "/call", "/role", "/skills", "/remember", "/jobs", "/usage",
+                        "/mymodel", "/model", "/update", "/voice", "/role", "/skills", "/remember", "/jobs", "/usage",
                         "/backup", "/restore", "/restoresys", "/add", "/rename",
                         "/rebio", "/bio", "/desc", "/setbio", "/rephoto", "/avatar",
                         "/mood", "/providers", "/send", "/sendfile", "/getfile", "/files",
@@ -4889,24 +4817,13 @@ def handle_event(rsp):
     elif t in ("rcvCallInvitation", "callInvitation", "incomingCall"):
         cid = ((rsp.get("contact") or {}).get("contactId")) or ((rsp.get("call") or {}).get("contactId"))
         if cid is not None and is_authorized_target(("direct", cid)):
-            cfg_c = load_config()
-            call_url = create_call_link_message(("direct", cid), cfg_c)
             executor.submit(
                 send_text_msg, ("direct", cid),
-                f"📞 *استلمت طلب مكالمتك من SimpleX!*\n"
-                f"للتحدث صوتياً بمقاطعات فورية، افتح غرفة المكالمة المؤمّنة:\n🔗 {call_url}",
+                "عذراً، ما أقدر أستقبل مكالمات حالياً — أرسل لي رسالة صوتية وبرد عليك بالصوت فوراً 🎙️",
                 False,
             )
     elif t == "newChatItems":
         for it in (rsp.get("chatItems") or []):
-            ci = it.get("chatItem") or it
-            mct = ((ci.get("content") or {}).get("msgContent") or {}).get("type") or ""
-            if "call" in str(mct).lower():
-                tgt = extract_target(it.get("chatInfo"))
-                if is_authorized_target(tgt):
-                    call_url = create_call_link_message(tgt, load_config())
-                    executor.submit(send_text_msg, tgt, f"📞 *اتصال وارد — افتح غرفة المكالمة الحية:*\n🔗 {call_url}", False)
-                    continue
             process_chat_item(it)
     elif t == "rcvFileDescrReady":
         achat = rsp.get("chatItem") or {}; ci = achat.get("chatItem") or achat
