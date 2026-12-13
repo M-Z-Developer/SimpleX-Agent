@@ -628,11 +628,11 @@ STATE_FILE = os.path.join(APP_HOME, "agent_state.json")
 HIST_FILE = os.path.join(APP_HOME, "chat_histories.json")
 MEMORY_FILE = os.path.join(APP_HOME, "user_memory.json")
 USER_PROFILE_FILE = os.path.join(APP_HOME, "user_profile.json")
-PROJECTS_INDEX_FILE = os.path.join(PROJECTS_DIR, "projects_index.json")
 USAGE_FILE = os.path.join(APP_HOME, "usage_stats.json")
 BACKUP_DIR = os.path.join(APP_HOME, "backups")
 SKILLS_DIR = os.path.join(APP_HOME, "skills")
 PROJECTS_DIR = os.path.join(APP_HOME, "projects")
+PROJECTS_INDEX_FILE = os.path.join(PROJECTS_DIR, "projects_index.json")
 SYSTEM_BACKUP = os.path.join(BACKUP_DIR, "system_backup.tar.gz")
 STAGED_DB_DIR = os.path.join(BACKUP_DIR, "pending_db_restore")
 PENDING_RESTART_FILE = os.path.join(APP_HOME, "pending_restart_notify.json")
@@ -6973,14 +6973,19 @@ start_agent_proc() {
 # ==================== أوامر CLI ====================
 cmd_start() {
   local force_rewrite="${1:-0}"
+  local fast_mode="${2:-0}"
   detect_arch
   detect_os
   info "النظام: ${OS_KIND} | المعمارية: ${ARCH_TAG} | glibc: $(get_glibc_version)"
 
   is_termux && has termux-wake-lock && { termux-wake-lock 2>/dev/null || true; info "wake-lock مفعّل."; }
 
-  install_deps
-  download_simplex
+  if [[ "$fast_mode" == "1" ]] && has python3 && has curl && has simplex-chat; then
+    info "وضع إعادة التشغيل السريع: التبعيات جاهزة."
+  else
+    install_deps
+    download_simplex
+  fi
   mkdir -p "$DB_DIR" "$FILES_DIR" "$TMP_DIR" "$BACKUP_DIR" "$SKILLS_DIR"
   stop_existing
   apply_pending_db_restore
@@ -7045,7 +7050,7 @@ cmd_stop() {
 case "${1:-help}" in
   start)      cmd_start 0 ;;
   stop)       cmd_stop ;;
-  restart)    cmd_stop; cmd_start 0 ;;
+  restart)    cmd_stop; cmd_start 0 1 ;;
   reset-code) cmd_stop; rm -f "${APP_HOME}/.self_improved"; cmd_start 1 ;;
   logs)       tail -n 50 "${APP_HOME}/agent.log" 2>/dev/null || true ;;
   *)          echo "الاستخدام: $0 {start|stop|restart|reset-code|logs}" ;;
