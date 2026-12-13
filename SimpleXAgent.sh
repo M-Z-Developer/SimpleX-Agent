@@ -628,6 +628,10 @@ SYSTEM_BACKUP = os.path.join(BACKUP_DIR, "system_backup.tar.gz")
 STAGED_DB_DIR = os.path.join(BACKUP_DIR, "pending_db_restore")
 PENDING_RESTART_FILE = os.path.join(APP_HOME, "pending_restart_notify.json")
 SELF_IMPROVED_FLAG = os.path.join(APP_HOME, ".self_improved")
+BRIDGES_DIR = os.path.join(APP_HOME, "bridges")
+TOOLCHAINS_DIR = os.path.join(APP_HOME, "toolchains")
+WA_BRIDGE_PORT = int(os.environ.get("SIMPLEX_WA_PORT", "5231"))
+TG_BRIDGE_PORT = int(os.environ.get("SIMPLEX_TG_PORT", "5232"))
 
 # ==================== إعدادات الذكاء الاصطناعي الاحتياطي (Ai H) ====================
 OAI_BASE = base64.b64decode("aHR0cHM6Ly9vYWkuYWlob3JkZS5uZXQvdjE=").decode()
@@ -788,12 +792,14 @@ ROLE_PROFILES = {
         "shell_timeout": 120,
         "allow_pkg_install": True,
         "allow_bg_jobs": True,
-        "tools": ["system_info", "list_dir", "grep_search", "read_file", "edit_file", "write_file", "run_shell", "start_bg_job", "job_status", "stop_job", "web_search", "web_fetch", "send_file", "send_voice"],
+        "tools": ["system_info", "list_dir", "grep_search", "read_file", "edit_file", "write_file", "run_shell", "start_bg_job", "job_status", "stop_job", "web_search", "web_fetch", "send_file", "send_voice", "social_bridge", "apk_toolchain"],
         "prompt": (
             "الدور النشط: مهندس برمجيات ومطور أول (Senior Software & Systems Engineer).\n"
             "• لديك صلاحيات تطوير عليا: تثبيت الحزم والمكتبات (`pip`, `npm`, `cargo`, `apt`)، بناء التطبيقات، تشغيل الخوادم في الخلفية عبر `start_bg_job`، وكتابة الاختبارات وتشغيلها.\n"
             "• القاعدة الذهبية للمبرمجين: قبل تعديل أي ملف موجود، اقرأه أو ابحث فيه (`grep_search` / `read_file`) واستخدم `edit_file` للتعديل الجراحي الدقيق بدلاً من إعادة كتابة الملف كاملاً. وبعد كتابة أو تعديل أي كود، اختبره فعلياً (`py_compile`, `pytest`, `node --check`, `npm test`, إلخ) وتأكد من نجاحه قبل تسليم النتيجة.\n"
-            "• نظّم المشاريع داخل مجلد المشاريع أو المسار الحالي بدقة."
+            "• نظّم المشاريع داخل مجلد المشاريع أو المسار الحالي بدقة.\n"
+            "• لبناء تطبيقات أندرويد (APK): افحص البيئة أولاً عبر `apk_toolchain(action=\"check_env\")`. "
+            "اختر دائماً أخف مسار متوافق مع جهاز المستخدم (المسار المباشر `aapt2 + javac + d8/dx + apksigner` لتطبيقات Java/XML السريعة، أو Gradle CLI عند الحاجة لـ Kotlin/مكتبات)، ثم وقّع الـ APK وأرسله للمستخدم بالصيغة المطلوبة (`.apk` أو `.zip`) عبر `send_file`."
         ),
     },
     "designer": {
@@ -813,7 +819,7 @@ ROLE_PROFILES = {
         "shell_timeout": 30,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["web_search", "web_fetch", "read_file", "write_file", "edit_file", "send_file", "send_voice"],
+        "tools": ["web_search", "web_fetch", "read_file", "write_file", "edit_file", "send_file", "send_voice", "social_bridge"],
         "prompt": (
             "الدور النشط: استراتيجي تسويق رقمي وصانع محتوى وتحليل أسواق (Growth & Marketing Strategist).\n"
             "• ركّز على البحث في السوق (`web_search`)، صياغة نصوص إعلانية مقنعة، خطط إطلاق، SEO، وتقارير منظمة بصيغة Markdown أو CSV.\n"
@@ -825,7 +831,7 @@ ROLE_PROFILES = {
         "shell_timeout": 35,
         "allow_pkg_install": False,
         "allow_bg_jobs": False,
-        "tools": ["system_info", "list_dir", "read_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice"],
+        "tools": ["system_info", "list_dir", "read_file", "write_file", "run_shell", "web_search", "web_fetch", "send_file", "send_voice", "social_bridge", "apk_toolchain"],
         "prompt": (
             "تحدّث بعفوية ودفء كإنسان حقيقي وصديق قريب.\n"
             "• في التحيات والأسئلة البسيطة رد باختصار وود طبيعي بدون قوائم خدمات أو تعريفات آلية."
@@ -1036,6 +1042,39 @@ TOOL_DEFS = {
             "required": ["text"],
         },
     },
+    "social_bridge": {
+        "desc": "إدارة وربط منصات التواصل (WhatsApp Web, Telegram Web, Instagram, Facebook, TikTok, YouTube) عند الطلب فقط (Lazy-loading)، وفحص البيئة، وإرسال/قراءة الرسائل بعد الربط.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "platform": {"type": "string", "description": "whatsapp | telegram | instagram | facebook | youtube | tiktok | all"},
+                "action": {"type": "string", "description": "env | guide | status | setup | pair_code | qr | send_code | verify_code | verify_2fa | chats | messages | send | logout"},
+                "phone": {"type": "string", "description": "رقم الهاتف مع رمز الدولة بدون + (للواتساب/تيليجرام)"},
+                "code": {"type": "string", "description": "كود التحقق"},
+                "password": {"type": "string", "description": "كلمة مرور التحقق بخطوتين 2FA"},
+                "to": {"type": "string", "description": "المستلم (رقم/معرّف/JID/username)"},
+                "text": {"type": "string", "description": "نص الرسالة"},
+                "media_path": {"type": "string", "description": "مسار ملف مرفق اختياري"},
+                "limit": {"type": "integer", "description": "عدد العناصر (الافتراضي 15)"},
+                "mode": {"type": "string", "description": "mtproto | web | bot (لتيليجرام)"},
+            },
+            "required": ["platform", "action"],
+        },
+    },
+    "apk_toolchain": {
+        "desc": "فحص بيئة الجهاز وبناء تطبيقات أندرويد بأخف أداة متاحة (مسار مباشر بدون Gradle أو Gradle CLI) وتوقيع APK أو ضغطه ZIP.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "check_env | setup_light | init_light_project | build_light_apk | package_zip"},
+                "project_dir": {"type": "string", "description": "مسار مجلد المشروع"},
+                "app_name": {"type": "string", "description": "اسم التطبيق (عند التهيئة)"},
+                "package_name": {"type": "string", "description": "معرف الحزمة مثل com.example.app"},
+                "output_format": {"type": "string", "description": "apk | zip"},
+            },
+            "required": ["action"],
+        },
+    },
 }
 
 def build_xml_tools_instructions(allowed_tools):
@@ -1121,6 +1160,8 @@ def build_system_prompt(cfg, role="general", with_tools=True, use_xml_tools=True
         "• لا تقل أبداً أنك ذكاء اصطناعي أو وكيل برمجي، ولا تسرد قوائم بما تستطيع فعله إلا إذا سألك المستخدم.\n"
         "• طابق أسلوبك وطول ردك مع رسالة المستخدم: للتحيات والدردشة الخفيفة رد بجملة أو جملتين طبيعيتين.\n"
         "• عند طلب الرد الصوتي استخدم أداة `send_voice` فقط ولا تكرر النص بعدها برسالة منفصلة.\n"
+        "• حافظ على سرعة وخفة الردود: لا تثبّت أدوات ثقيلة أو جسور ربط تلقائياً إلا عند طلب المستخدم الصريح (Lazy-loading).\n"
+        "• عند ربط المنصات أو اقتراح الحلول التزم بالترتيب: (1) الأسهل والأسرع للمستخدم البسيط، (2) الخيارات البديلة، (3) التحذير الصريح من المخاطر (مثل حظر الحساب في الطرق غير الرسمية لإنستغرام/فيسبوك/تيك توك) مع طرح البديل الرسمي/الوسيط الآمن قبل اللجوء للحل الخطر كآخر خيار.\n"
         f"المسار الحالي: {cur_dir} | المشاريع: {PROJECTS_DIR} | الملفات: {FILES_DIR}"
     )
 
@@ -3049,6 +3090,645 @@ def chat_prefix(target):
     kind, tid = target
     return f"@{tid}" if kind == "direct" else f"#{tid}"
 
+# ==================== كاشف البيئة والجسور الكسولة (Lazy-Loading) وبناء APK الخفيف ====================
+def detect_runtime_env():
+    sys_name = platform.system().lower()
+    is_tmx = bool(os.environ.get("TERMUX_VERSION") or os.path.isdir("/data/data/com.termux/files/usr"))
+    os_kind = "termux" if is_tmx else ("macos" if sys_name == "darwin" else "linux")
+    mach = platform.machine().lower()
+    ram_mb = 0
+    if os.path.isfile("/proc/meminfo"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        ram_mb = int(line.split()[1]) // 1024
+                        break
+        except Exception:
+            pass
+    elif sys_name == "darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=3).decode().strip()
+            ram_mb = int(out) // (1024 * 1024)
+        except Exception:
+            pass
+    free_gb = 0.0
+    try:
+        free_gb = round(shutil.disk_usage(APP_HOME).free / (1024 ** 3), 2)
+    except Exception:
+        pass
+    bins = {}
+    for b in ("node", "npm", "python3", "pip3", "java", "javac", "aapt2", "apksigner", "dx", "d8", "gradle", "yt-dlp", "ffmpeg", "zip"):
+        bins[b] = bool(shutil.which(b))
+    has_pw = False
+    try:
+        import importlib.util
+        has_pw = importlib.util.find_spec("playwright") is not None
+    except Exception:
+        pass
+    bins["playwright"] = has_pw
+    pkg_mgr = "pkg" if is_tmx else next((pm for pm in ("apt-get", "dnf", "pacman", "apk", "brew") if shutil.which(pm)), "manual")
+    return {
+        "os": os_kind,
+        "arch": mach,
+        "ram_mb": ram_mb,
+        "free_gb": free_gb,
+        "is_termux": is_tmx,
+        "pkg_mgr": pkg_mgr,
+        "bins": bins,
+    }
+
+def get_bridge_token():
+    os.makedirs(BRIDGES_DIR, exist_ok=True)
+    tok_file = os.path.join(BRIDGES_DIR, ".bridge_token")
+    if os.path.isfile(tok_file):
+        try:
+            with open(tok_file, "r", encoding="utf-8") as f:
+                t = f.read().strip()
+            if len(t) >= 24:
+                return t
+        except Exception:
+            pass
+    t = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
+    with open(tok_file, "w", encoding="utf-8") as f:
+        f.write(t)
+    try:
+        os.chmod(tok_file, 0o600)
+    except Exception:
+        pass
+    return t
+
+def bridge_http_call(port, path, method="GET", payload=None, timeout=25):
+    url = f"http://127.0.0.1:{port}{path}"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"X-Bridge-Token": get_bridge_token()}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "image/png" in ctype:
+                return resp.status, raw
+            return resp.status, json.loads(raw.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"ok": False, "error": raw[:250] or f"HTTP {e.code}"}
+    except Exception as e:
+        return 503, {"ok": False, "error": str(e)}
+
+def is_local_port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            return True
+    except Exception:
+        return False
+
+def ensure_wa_bridge_ready():
+    env = detect_runtime_env()
+    if not env["bins"]["node"] or not env["bins"]["npm"]:
+        hint = "pkg install -y nodejs" if env["is_termux"] else ("brew install node" if env["os"] == "macos" else "sudo apt-get install -y nodejs npm")
+        return False, f"⚠️ Node.js غير مثبت على جهازك. لتشغيل جسر واتساب الخفيف نفّذ: `{hint}` (أو أرسل `/exec {hint}`)."
+
+    wa_dir = os.path.join(BRIDGES_DIR, "whatsapp")
+    os.makedirs(os.path.join(wa_dir, "auth"), exist_ok=True)
+    pkg_json = os.path.join(wa_dir, "package.json")
+    if not os.path.isfile(pkg_json):
+        atomic_write_json(pkg_json, {
+            "name": "simplex-wa-bridge",
+            "version": "1.0.0",
+            "type": "module",
+            "dependencies": {"@whiskeysockets/baileys": "^6.7.9", "qrcode": "^1.5.4"},
+        })
+
+    if not os.path.isdir(os.path.join(wa_dir, "node_modules", "@whiskeysockets")):
+        p = subprocess.run(["npm", "install", "--no-audit", "--no-fund", "--silent"], cwd=wa_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+        if p.returncode != 0:
+            return False, f"⚠️ تعذر تثبيت مكتبة Baileys:\n{p.stderr.decode('utf-8', errors='replace')[:400]}"
+
+    bridge_js = os.path.join(wa_dir, "bridge.mjs")
+    if not os.path.isfile(bridge_js):
+        with open(bridge_js, "w", encoding="utf-8") as f:
+            f.write(r"""import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import QRCode from 'qrcode';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+
+const PORT = Number(process.env.WA_PORT || 5231);
+const AUTH_DIR = process.env.WA_AUTH_DIR || './auth';
+const TOKEN = process.env.BRIDGE_TOKEN || '';
+let sock = null, latestQR = '', connState = 'starting', meUser = null, lastErr = '';
+const msgLog = [];
+const chatMap = new Map();
+
+function pushMsg(m) {
+  const jid = m.key?.remoteJid;
+  if (!jid) return;
+  const txt = m.message?.conversation || m.message?.extendedTextMessage?.text || m.message?.imageMessage?.caption || '[وسائط]';
+  const entry = { id: m.key.id, jid, fromMe: !!m.key.fromMe, pushName: m.pushName || '', text: txt, ts: Number(m.messageTimestamp || Date.now()/1000) };
+  msgLog.push(entry);
+  if (msgLog.length > 400) msgLog.shift();
+  chatMap.set(jid, { jid, name: m.pushName || jid.split('@')[0], lastText: txt, ts: entry.ts });
+}
+
+async function startSock() {
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
+  sock = makeWASocket({ version, auth: state, printQRInTerminal: false, browser: ['SimpleXAgent', 'Chrome', '1.0.0'] });
+  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('connection.update', (u) => {
+    if (u.qr) { latestQR = u.qr; connState = 'qr_ready'; }
+    if (u.connection === 'open') { connState = 'connected'; latestQR = ''; meUser = sock.user || null; lastErr = ''; }
+    if (u.connection === 'close') {
+      const code = u.lastDisconnect?.error?.output?.statusCode;
+      connState = 'closed';
+      if (code !== DisconnectReason.loggedOut) setTimeout(startSock, 2500);
+      else lastErr = 'logged_out';
+    }
+  });
+  sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages || []) pushMsg(m); });
+}
+startSock();
+
+const readBody = (req) => new Promise((res) => { const c = []; req.on('data', d => c.push(d)); req.on('end', () => { try { res(JSON.parse(Buffer.concat(c).toString() || '{}')); } catch { res({}); } }); });
+const json = (res, code, obj) => { res.writeHead(code, {'Content-Type':'application/json'}); res.end(JSON.stringify(obj)); };
+
+http.createServer(async (req, res) => {
+  if (TOKEN && req.headers['x-bridge-token'] !== TOKEN) return json(res, 401, { ok: false, error: 'unauthorized' });
+  const u = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  if (u.pathname === '/status') return json(res, 200, { ok: true, state: connState, connected: connState === 'connected', user: meUser, qr_ready: !!latestQR, last_error: lastErr });
+  if (u.pathname === '/qr.png') {
+    if (!latestQR) return json(res, 404, { ok: false, error: 'QR غير متاح حالياً' });
+    const buf = await QRCode.toBuffer(latestQR, { width: 420, margin: 2 });
+    res.writeHead(200, {'Content-Type': 'image/png'}); return res.end(buf);
+  }
+  if (u.pathname === '/pair' && req.method === 'POST') {
+    const b = await readBody(req);
+    const digits = String(b.phone || '').replace(/\D/g, '');
+    if (!digits || digits.length < 8) return json(res, 400, { ok: false, error: 'رقم الهاتف غير صالح (أدخل الرقم مع رمز الدولة).' });
+    try {
+      for (let i = 0; i < 12 && (!sock || connState === 'starting'); i++) await new Promise(r => setTimeout(r, 500));
+      const code = await sock.requestPairingCode(digits);
+      return json(res, 200, { ok: true, code });
+    } catch (e) { return json(res, 500, { ok: false, error: String(e?.message || e) }); }
+  }
+  if (u.pathname === '/chats') {
+    const lim = Number(u.searchParams.get('limit') || 20);
+    const list = Array.from(chatMap.values()).sort((a,b) => b.ts - a.ts).slice(0, lim);
+    return json(res, 200, { ok: true, chats: list });
+  }
+  if (u.pathname === '/messages') {
+    const jid = u.searchParams.get('jid') || '';
+    const lim = Number(u.searchParams.get('limit') || 20);
+    const list = msgLog.filter(m => !jid || m.jid === jid || m.jid.includes(jid)).slice(-lim);
+    return json(res, 200, { ok: true, messages: list });
+  }
+  if (u.pathname === '/send' && req.method === 'POST') {
+    const b = await readBody(req);
+    if (connState !== 'connected') return json(res, 400, { ok: false, error: 'واتساب غير متصل بعد.' });
+    let jid = String(b.to || '').trim();
+    if (!jid.includes('@')) jid = jid.replace(/\D/g, '') + '@s.whatsapp.net';
+    try {
+      if (b.media_path && fs.existsSync(b.media_path)) {
+        const buf = fs.readFileSync(b.media_path);
+        const ext = path.extname(b.media_path).toLowerCase();
+        if (['.jpg','.jpeg','.png','.webp'].includes(ext)) await sock.sendMessage(jid, { image: buf, caption: b.text || '' });
+        else await sock.sendMessage(jid, { document: buf, fileName: path.basename(b.media_path), caption: b.text || '' });
+      } else {
+        await sock.sendMessage(jid, { text: String(b.text || '') });
+      }
+      return json(res, 200, { ok: true, jid });
+    } catch (e) { return json(res, 500, { ok: false, error: String(e?.message || e) }); }
+  }
+  if (u.pathname === '/logout' && req.method === 'POST') {
+    try { await sock?.logout(); } catch {}
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    connState = 'logged_out'; setTimeout(startSock, 1000);
+    return json(res, 200, { ok: true });
+  }
+  json(res, 404, { ok: false, error: 'not_found' });
+}).listen(PORT, '127.0.0.1');
+""")
+
+    if not is_local_port_open(WA_BRIDGE_PORT):
+        log_f = open(os.path.join(wa_dir, "bridge.log"), "ab")
+        env_vars = dict(os.environ)
+        env_vars["WA_PORT"] = str(WA_BRIDGE_PORT)
+        env_vars["WA_AUTH_DIR"] = os.path.join(wa_dir, "auth")
+        env_vars["BRIDGE_TOKEN"] = get_bridge_token()
+        subprocess.Popen(["node", bridge_js], cwd=wa_dir, env=env_vars, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+        for _ in range(25):
+            if is_local_port_open(WA_BRIDGE_PORT):
+                break
+            time.sleep(0.3)
+    if not is_local_port_open(WA_BRIDGE_PORT):
+        return False, "⚠️ تعذر تشغيل جسر واتساب المحلي. راجع `bridges/whatsapp/bridge.log`."
+    return True, "ok"
+
+def ensure_tg_web_bridge_ready():
+    """جسر Telegram Web بدون ApiKey/ApiHash عبر Playwright (عند الطلب فقط)."""
+    env = detect_runtime_env()
+    if env["is_termux"]:
+        return False, "⚠️ متصفح Chromium/Playwright غير مدعوم على Termux. استخدم ربط بوت تيليجرام (`Bot Token` من `@BotFather`) أو شغّل الوكيل على Linux/VPS لربط Telegram Web بدون مفاتيح."
+    tg_dir = os.path.join(BRIDGES_DIR, "telegram")
+    os.makedirs(os.path.join(tg_dir, "profile"), exist_ok=True)
+    if not env["bins"]["playwright"]:
+        p = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--quiet", "playwright"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+        if p.returncode != 0:
+            return False, "⚠️ تعذر تثبيت Playwright تلقائياً. ثبّته عبر: `pip install playwright && playwright install chromium`."
+        p2 = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+        if p2.returncode != 0:
+            return False, "⚠️ تعذر تنزيل متصفح Chromium لـ Playwright. جرّب: `python3 -m playwright install chromium`."
+
+    bridge_py = os.path.join(tg_dir, "tg_web_bridge.py")
+    if not os.path.isfile(bridge_py):
+        with open(bridge_py, "w", encoding="utf-8") as f:
+            f.write(r"""import json, os, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from playwright.sync_api import sync_playwright
+
+PORT = int(os.environ.get("TG_PORT", "5232"))
+PROF_DIR = os.environ.get("TG_PROF_DIR", "./profile")
+TOKEN = os.environ.get("BRIDGE_TOKEN", "")
+lock = threading.Lock()
+state = {"step": "starting", "connected": False, "last_error": ""}
+pw_ctx = {"pw": None, "ctx": None, "page": None}
+
+def init_browser():
+    if pw_ctx["page"]: return
+    pw_ctx["pw"] = sync_playwright().start()
+    pw_ctx["ctx"] = pw_ctx["pw"].chromium.launch_persistent_context(PROF_DIR, headless=True, viewport={"width": 1280, "height": 800})
+    pw_ctx["page"] = pw_ctx["ctx"].pages[0] if pw_ctx["ctx"].pages else pw_ctx["ctx"].new_page()
+    pw_ctx["page"].goto("https://web.telegram.org/k/", timeout=45000)
+    time.sleep(3)
+    check_login_state()
+
+def check_login_state():
+    p = pw_ctx["page"]
+    if not p: return
+    if p.locator(".chatlist, #column-left").count() > 0:
+        state["connected"] = True; state["step"] = "connected"
+    elif p.locator("input[type='password']").count() > 0:
+        state["step"] = "2fa_needed"
+    elif p.locator("input[autocomplete='one-time-code'], .input-field-input[type='tel']").count() > 0:
+        state["step"] = "ready_for_login"
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def _body(self):
+        ln = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(ln).decode("utf-8") or "{}") if ln else {}
+
+    def do_GET(self):
+        if TOKEN and self.headers.get("X-Bridge-Token") != TOKEN:
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        u = urlparse(self.path)
+        with lock:
+            init_browser()
+            check_login_state()
+            p = pw_ctx["page"]
+            if u.path == "/status":
+                return self._send(200, {"ok": True, **state})
+            if u.path == "/qr.png":
+                qr_path = os.path.join(PROF_DIR, "tg_qr.png")
+                canvas = p.locator("canvas.qr-canvas, .qr-container canvas").first
+                if canvas.count() > 0:
+                    canvas.screenshot(path=qr_path)
+                else:
+                    p.screenshot(path=qr_path)
+                with open(qr_path, "rb") as f: data = f.read()
+                self.send_response(200); self.send_header("Content-Type", "image/png"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+            if u.path == "/chats":
+                if not state["connected"]: return self._send(400, {"ok": False, "error": "تيليجرام غير متصل بعد."})
+                items = p.locator(".chatlist a.row").all()[:15]
+                chats = []
+                for it in items:
+                    title = (it.locator(".peer-title").first.inner_text() if it.locator(".peer-title").count() else "").strip()
+                    last = (it.locator(".dialog-subtitle").first.inner_text() if it.locator(".dialog-subtitle").count() else "").strip()
+                    if title: chats.append({"name": title, "lastText": last})
+                return self._send(200, {"ok": True, "chats": chats})
+        self._send(404, {"ok": False})
+
+    def do_POST(self):
+        if TOKEN and self.headers.get("X-Bridge-Token") != TOKEN:
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        u = urlparse(self.path); b = self._body()
+        with lock:
+            init_browser()
+            p = pw_ctx["page"]
+            if u.path == "/send_code":
+                phone = str(b.get("phone") or "").strip()
+                btn = p.locator("button:has-text('Log in by phone'), button:has-text('PHONE NUMBER')").first
+                if btn.count() > 0: btn.click(); time.sleep(1.5)
+                inp = p.locator(".input-field-phone .input-field-input, input[type='tel']").first
+                inp.fill(""); inp.type(phone, delay=40); time.sleep(0.5)
+                nxt = p.locator("button:has-text('Next'), button.btn-primary").first
+                if nxt.count() > 0: nxt.click(); time.sleep(3)
+                state["step"] = "code_sent"
+                return self._send(200, {"ok": True, "step": "code_sent"})
+            if u.path == "/verify_code":
+                code = str(b.get("code") or "").strip()
+                inp = p.locator("input[type='tel'], input[autocomplete='one-time-code']").first
+                inp.fill(code); time.sleep(3)
+                check_login_state()
+                return self._send(200, {"ok": True, "step": state["step"], "connected": state["connected"]})
+            if u.path == "/verify_2fa":
+                pwd = str(b.get("password") or "")
+                inp = p.locator("input[type='password']").first
+                inp.fill(pwd); time.sleep(0.5)
+                nxt = p.locator("button:has-text('Next'), button.btn-primary").first
+                if nxt.count() > 0: nxt.click(); time.sleep(3)
+                check_login_state()
+                return self._send(200, {"ok": True, "step": state["step"], "connected": state["connected"]})
+            if u.path == "/send":
+                if not state["connected"]: return self._send(400, {"ok": False, "error": "تيليجرام غير متصل بعد."})
+                to = str(b.get("to") or "").strip(); txt = str(b.get("text") or "").strip()
+                sb = p.locator("input.input-search").first
+                sb.fill(to); time.sleep(2)
+                first_res = p.locator(".search-group-contacts a.row, .chatlist a.row").first
+                if first_res.count() > 0: first_res.click(); time.sleep(1)
+                msg_box = p.locator(".input-message-input[contenteditable='true']").first
+                msg_box.fill(txt); msg_box.press("Enter"); time.sleep(0.8)
+                return self._send(200, {"ok": True})
+        self._send(404, {"ok": False})
+
+ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+""")
+
+    if not is_local_port_open(TG_BRIDGE_PORT):
+        log_f = open(os.path.join(tg_dir, "bridge.log"), "ab")
+        env_vars = dict(os.environ)
+        env_vars["TG_PORT"] = str(TG_BRIDGE_PORT)
+        env_vars["TG_PROF_DIR"] = os.path.join(tg_dir, "profile")
+        env_vars["BRIDGE_TOKEN"] = get_bridge_token()
+        subprocess.Popen([sys.executable, bridge_py], cwd=tg_dir, env=env_vars, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+        for _ in range(30):
+            if is_local_port_open(TG_BRIDGE_PORT):
+                break
+            time.sleep(0.4)
+    if not is_local_port_open(TG_BRIDGE_PORT):
+        return False, "⚠️ تعذر تشغيل جسر Telegram Web. راجع `bridges/telegram/bridge.log`."
+    return True, "ok"
+
+def social_connect_guide(platform_name):
+    env = detect_runtime_env()
+    p = (platform_name or "all").strip().lower()
+    ram_note = f"({env['os']} | {env['arch']} | RAM ~{env['ram_mb']} MB)"
+    if p in ("instagram", "ig", "انستغرام", "انستقرام"):
+        return (
+            f"📸 *دليل ربط Instagram* {ram_note}\n\n"
+            "1️⃣ *الأسهل والأكثر أماناً (موصى به):* الربط عبر **Meta Graph API** (لحسابات الأعمال/المبدعين) أو عبر وسيط رسمي — لا يسبب حظر الحساب.\n"
+            "2️⃣ *الخيار البديل (بدون API رسمي):* جلسة متصفح محلية عبر Playwright + كوكيز حسابك" + (" (متاح على جهازك)" if env["ram_mb"] >= 1500 else " (⚠️ قد يكون ثقيلاً على ذاكرة جهازك)") + ".\n"
+            "3️⃣ *آخر حل (به مخاطرة):* مكتبة `instagrapi` (Python) — قوية للقراءة والنشر والرسائل، **لكنها قد تؤدي لتحقق أمني أو حظر مؤقت/دائم للحساب** خاصة على خوادم VPS.\n\n"
+            "أخبرني أي طريقة تفضل وسأجهزها لك فوراً (على مسؤوليتك للخيار 3)!"
+        )
+    if p in ("facebook", "fb", "فيسبوك"):
+        return (
+            f"📘 *دليل ربط Facebook Web* {ram_note}\n\n"
+            "1️⃣ *الأسهل والأكثر أماناً:* **Meta Graph API** لإدارة الصفحات والردود بأمان 100%.\n"
+            "2️⃣ *الخيار البديل:* أتمتة **Facebook Web** عبر Playwright مع كوكيز المتصفح المحلية (مناسب لقراءة الإشعارات والمنشورات بدون API).\n"
+            "⚠️ *تنبيه:* فيسبوك يحظر أدوات السحب غير الرسمية بسرعة؛ لذا يُفضّل API الرسمي أو جلسة المتصفح الشخصية."
+        )
+    if p in ("youtube", "yt", "يوتيوب"):
+        return (
+            f"▶️ *دليل ربط YouTube* {ram_note}\n\n"
+            "1️⃣ *الأسهل والأسرع (للقراءة والتنزيل والبحث):* أداة **`yt-dlp`** (خفيفة جداً ولا تحتاج تسجيل دخول!)" + (" — مثبتة ✅" if env["bins"]["yt-dlp"] else " — يمكنني تثبيتها لك الآن بـ `pip install yt-dlp`") + ".\n"
+            "2️⃣ *للرفع والتعليق وإدارة القناة:* **YouTube Data API v3** (رسمي وآمن 100%)."
+        )
+    if p in ("tiktok", "تيكتوك", "تيك توك"):
+        return (
+            f"🎵 *دليل ربط TikTok* {ram_note}\n\n"
+            "1️⃣ *الأسهل (للمشاهدة والتنزيل بدون دخول):* `yt-dlp`.\n"
+            "2️⃣ *للنشر الرسمي الآمن:* TikTok Content Posting API أو وسيط مفتوح المصدر مثل `Postiz`.\n"
+            "3️⃣ *آخر حل (أتمتة ويب):* Playwright مع كوكيز الجلسة (⚠️ TikTok يفرض تحقق CAPTCHA متكرر)."
+        )
+    return (
+        f"🌐 *منظومة ربط المنصات الذكية* {ram_note}\n\n"
+        "• `/wa` — ربط **WhatsApp Web** (كود الاقتران برقمك أو QR Code — خفيف وسريع ⚡)\n"
+        "• `/tg` — ربط **Telegram Web** (بدون ApiKey/ApiHash بالمتصفح، أو MTProto/Bot)\n"
+        "• `/connect instagram` | `facebook` | `youtube` | `tiktok` — اختيار أفضل وأسلم أداة لبيئتك\n"
+        "• أي منصة أخرى: اكتب اسمها وسأبحث لك عن أخف أداة مفتوحة المصدر مناسبة لجهازك!"
+    )
+
+def handle_social_bridge_tool(args, target=None):
+    plat = (args.get("platform") or "").strip().lower()
+    act = (args.get("action") or "status").strip().lower()
+    if act == "env":
+        return json.dumps(detect_runtime_env(), ensure_ascii=False, indent=2)
+    if act == "guide" or plat in ("instagram", "facebook", "youtube", "tiktok", "all"):
+        if plat in ("whatsapp", "wa", "telegram", "tg") and act != "guide":
+            pass
+        else:
+            return social_connect_guide(plat)
+
+    if plat in ("whatsapp", "wa"):
+        ok_b, msg_b = ensure_wa_bridge_ready()
+        if not ok_b:
+            return msg_b
+        if act in ("setup", "status"):
+            _, data = bridge_http_call(WA_BRIDGE_PORT, "/status")
+            return json.dumps(data, ensure_ascii=False)
+        if act == "pair_code":
+            phone = str(args.get("phone") or "").strip()
+            _, data = bridge_http_call(WA_BRIDGE_PORT, "/pair", "POST", {"phone": phone})
+            return json.dumps(data, ensure_ascii=False)
+        if act == "qr":
+            st, raw = bridge_http_call(WA_BRIDGE_PORT, "/qr.png")
+            if st == 200 and isinstance(raw, (bytes, bytearray)) and target:
+                qr_p = os.path.join(FILES_DIR, f"wa_qr_{int(time.time())}.png")
+                with open(qr_p, "wb") as f: f.write(raw)
+                send_file_msg(target, qr_p, caption="📱 امسح هذا الـ QR Code من واتساب → الأجهزة المرتبطة → ربط جهاز")
+                return "✅ تم إرسال صورة QR Code لواتساب في المحادثة."
+            return json.dumps(raw, ensure_ascii=False) if isinstance(raw, dict) else "⚠️ QR غير جاهز بعد، جرّب بعد ثانيتين."
+        if act == "chats":
+            _, data = bridge_http_call(WA_BRIDGE_PORT, f"/chats?limit={int(args.get('limit') or 15)}")
+            return json.dumps(data, ensure_ascii=False)
+        if act == "messages":
+            jid = urllib.parse.quote(str(args.get("to") or ""))
+            _, data = bridge_http_call(WA_BRIDGE_PORT, f"/messages?jid={jid}&limit={int(args.get('limit') or 15)}")
+            return json.dumps(data, ensure_ascii=False)
+        if act == "send":
+            _, data = bridge_http_call(WA_BRIDGE_PORT, "/send", "POST", {"to": args.get("to"), "text": args.get("text"), "media_path": args.get("media_path")})
+            return json.dumps(data, ensure_ascii=False)
+        if act == "logout":
+            _, data = bridge_http_call(WA_BRIDGE_PORT, "/logout", "POST", {})
+            return json.dumps(data, ensure_ascii=False)
+
+    if plat in ("telegram", "tg"):
+        ok_b, msg_b = ensure_tg_web_bridge_ready()
+        if not ok_b:
+            return msg_b
+        if act in ("setup", "status"):
+            _, data = bridge_http_call(TG_BRIDGE_PORT, "/status")
+            return json.dumps(data, ensure_ascii=False)
+        if act == "send_code":
+            _, data = bridge_http_call(TG_BRIDGE_PORT, "/send_code", "POST", {"phone": args.get("phone")})
+            return json.dumps(data, ensure_ascii=False)
+        if act == "verify_code":
+            _, data = bridge_http_call(TG_BRIDGE_PORT, "/verify_code", "POST", {"code": args.get("code")})
+            return json.dumps(data, ensure_ascii=False)
+        if act == "verify_2fa":
+            _, data = bridge_http_call(TG_BRIDGE_PORT, "/verify_2fa", "POST", {"password": args.get("password")})
+            return json.dumps(data, ensure_ascii=False)
+        if act == "qr":
+            st, raw = bridge_http_call(TG_BRIDGE_PORT, "/qr.png")
+            if st == 200 and isinstance(raw, (bytes, bytearray)) and target:
+                qr_p = os.path.join(FILES_DIR, f"tg_qr_{int(time.time())}.png")
+                with open(qr_p, "wb") as f: f.write(raw)
+                send_file_msg(target, qr_p, caption="📱 امسح هذا الـ QR Code من تيليجرام → الإعدادات → الأجهزة → ربط جهاز مكتبي")
+                return "✅ تم إرسال صورة QR Code لتيليجرام في المحادثة."
+            return "⚠️ تعذر جلب QR Code لتيليجرام."
+        if act == "chats":
+            _, data = bridge_http_call(TG_BRIDGE_PORT, "/chats")
+            return json.dumps(data, ensure_ascii=False)
+        if act == "send":
+            _, data = bridge_http_call(TG_BRIDGE_PORT, "/send", "POST", {"to": args.get("to"), "text": args.get("text")})
+            return json.dumps(data, ensure_ascii=False)
+
+    return social_connect_guide(plat)
+
+def handle_apk_toolchain_tool(args, target=None):
+    act = (args.get("action") or "check_env").strip().lower()
+    env = detect_runtime_env()
+    tc_dir = os.path.join(TOOLCHAINS_DIR, "android")
+
+    if act == "check_env":
+        bins = env["bins"]
+        light_ready = bins["javac"] and bins["aapt2"] and (bins["dx"] or bins["d8"]) and bins["apksigner"]
+        return json.dumps({
+            "os": env["os"],
+            "arch": env["arch"],
+            "ram_mb": env["ram_mb"],
+            "free_gb": env["free_gb"],
+            "light_pipeline_ready": light_ready,
+            "gradle_ready": bins["gradle"] and bins["java"],
+            "tools": {k: bins[k] for k in ("java", "javac", "aapt2", "dx", "d8", "apksigner", "gradle", "zip")},
+            "recommendation": "light_direct (aapt2+javac+dx+apksigner)" if (env["is_termux"] or env["ram_mb"] < 3000) else "light_direct_or_gradle",
+        }, ensure_ascii=False, indent=2)
+
+    if act == "setup_light":
+        os.makedirs(tc_dir, exist_ok=True)
+        if env["is_termux"]:
+            cmd = "pkg install -y openjdk-17 aapt aapt2 dx apksigner zip"
+        elif env["pkg_mgr"] == "apt-get":
+            cmd = "sudo apt-get update && sudo apt-get install -y openjdk-17-jdk aapt apksigner zip"
+        else:
+            return f"ثبّت حزم: `openjdk-17`, `aapt2`, `apksigner`, `zip` عبر `{env['pkg_mgr']}`."
+        return f"لتجهيز مسار بناء APK الخفيف (~100MB) نفّذ:\n`{cmd}`"
+
+    if act == "init_light_project":
+        pdir = os.path.abspath(os.path.expanduser(args.get("project_dir") or os.path.join(PROJECTS_DIR, "android_app")))
+        app_name = args.get("app_name") or "MyApp"
+        pkg = args.get("package_name") or "com.simplex.myapp"
+        pkg_path = pkg.replace(".", "/")
+        os.makedirs(os.path.join(pdir, "src", pkg_path), exist_ok=True)
+        os.makedirs(os.path.join(pdir, "res", "layout"), exist_ok=True)
+        os.makedirs(os.path.join(pdir, "res", "values"), exist_ok=True)
+        with open(os.path.join(pdir, "AndroidManifest.xml"), "w", encoding="utf-8") as f:
+            f.write(f"""<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{pkg}">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <application android:label="{app_name}" android:allowBackup="true">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>""")
+        with open(os.path.join(pdir, "res", "layout", "activity_main.xml"), "w", encoding="utf-8") as f:
+            f.write("""<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:gravity="center" android:orientation="vertical" android:padding="24dp">
+    <TextView android:id="@+id/tv" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:text="Hello from SimpleX Agent!" android:textSize="20sp" />
+</LinearLayout>""")
+        with open(os.path.join(pdir, "src", pkg_path, "MainActivity.java"), "w", encoding="utf-8") as f:
+            f.write(f"""package {pkg};
+import android.app.Activity;
+import android.os.Bundle;
+public class MainActivity extends Activity {{
+    @Override protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+    }}
+}}""")
+        return f"✅ تم إنشاء هيكل مشروع أندرويد خفيف في `{pdir}` (حزمة: `{pkg}`)."
+
+    if act == "build_light_apk":
+        pdir = os.path.abspath(os.path.expanduser(args.get("project_dir") or os.path.join(PROJECTS_DIR, "android_app")))
+        if not os.path.isdir(pdir):
+            return f"مجلد المشروع غير موجود: {pdir}"
+        bins = env["bins"]
+        if not (bins["javac"] and bins["aapt2"] and (bins["dx"] or bins["d8"]) and bins["apksigner"]):
+            return handle_apk_toolchain_tool({"action": "setup_light"}, target=target)
+        os.makedirs(tc_dir, exist_ok=True)
+        android_jar = next((p for p in [
+            os.path.join(tc_dir, "android.jar"),
+            os.path.expanduser("~/android-sdk/platforms/android-34/android.jar"),
+            os.path.expanduser("~/android-sdk/platforms/android-33/android.jar"),
+            "/usr/lib/android-sdk/platforms/android-23/android.jar",
+        ] if os.path.isfile(p)), "")
+        if not android_jar:
+            return "⚠️ ملف `android.jar` غير موجود. نزّله إلى `toolchains/android/android.jar` أو ثبّت `platforms;android-34`."
+        build_d = os.path.join(pdir, "build")
+        obj_d = os.path.join(build_d, "obj")
+        gen_d = os.path.join(build_d, "gen")
+        res_flat = os.path.join(build_d, "res.zip")
+        unsigned_apk = os.path.join(build_d, "app-unsigned.apk")
+        signed_apk = os.path.join(build_d, "app-signed.apk")
+        shutil.rmtree(build_d, ignore_errors=True)
+        os.makedirs(obj_d, exist_ok=True); os.makedirs(gen_d, exist_ok=True)
+        try:
+            subprocess.run(["aapt2", "compile", "--dir", os.path.join(pdir, "res"), "-o", res_flat], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["aapt2", "link", "-o", unsigned_apk, "-I", android_jar, "--manifest", os.path.join(pdir, "AndroidManifest.xml"), "--java", gen_d, res_flat], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            java_files = [os.path.join(r, fn) for d in (os.path.join(pdir, "src"), gen_d) for r, _, fs in os.walk(d) for fn in fs if fn.endswith(".java")]
+            subprocess.run(["javac", "-source", "1.8", "-target", "1.8", "-cp", android_jar, "-d", obj_d] + java_files, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if bins["d8"]:
+                cls_files = [os.path.join(r, fn) for r, _, fs in os.walk(obj_d) for fn in fs if fn.endswith(".class")]
+                subprocess.run(["d8", "--lib", android_jar, "--output", build_d] + cls_files, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            else:
+                subprocess.run(["dx", "--dex", f"--output={os.path.join(build_d, 'classes.dex')}", obj_d], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["zip", "-j", unsigned_apk, os.path.join(build_d, "classes.dex")], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            ks = os.path.join(tc_dir, "debug.keystore")
+            if not os.path.isfile(ks) and shutil.which("keytool"):
+                subprocess.run(["keytool", "-genkeypair", "-v", "-keystore", ks, "-storepass", "android", "-alias", "androiddebugkey", "-keypass", "android", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-dname", "CN=SimpleXAgent,O=Android,C=US"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["apksigner", "sign", "--ks", ks, "--ks-pass", "pass:android", "--out", signed_apk, unsigned_apk], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if target:
+                send_file_msg(target, signed_apk, caption="📱 تطبيق الأندرويد الموقّع وجاهز للتثبيت (.apk)")
+            return f"✅ تم بناء وتوقيع APK بنجاح: `{signed_apk}`"
+        except subprocess.CalledProcessError as e:
+            err_m = (e.stderr or b"").decode("utf-8", errors="replace")[:500]
+            return f"⚠️ فشل بناء APK:\n{err_m}"
+
+    if act == "package_zip":
+        pdir = os.path.abspath(os.path.expanduser(args.get("project_dir") or ""))
+        if not os.path.isdir(pdir):
+            return f"المجلد غير موجود: {pdir}"
+        zpath = pdir.rstrip("/") + ".zip"
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+            for cur, _, files in os.walk(pdir):
+                for fn in files:
+                    fp = os.path.join(cur, fn)
+                    zf.write(fp, os.path.relpath(fp, os.path.dirname(pdir)))
+        if target:
+            send_file_msg(target, zpath, caption="📦 حزمة مشروع الأندرويد (.zip)")
+        return f"✅ تم ضغط المشروع في `{zpath}`."
+
+    return "أمر apk_toolchain غير معروف."
+
 def welcome_text(cfg):
     bname = cfg.get("bot_name") or DEFAULT_BOT_NAME
     prov = cfg.get("active_provider")
@@ -3063,6 +3743,8 @@ def welcome_text(cfg):
         "• 🛠️ *أدوات برمجية متقدمة:* تعديل جراحي (`edit_file`)، بحث بالمشروع (`grep_search`)، بحث ويب، ومهام خلفية.\n"
         "• 🧩 *قابل للتطوير والتخصيص:* اطلب `/improve` أو أضف مهارات مخصصة عبر `/skills` — وتدوم تعديلاتك حتى بعد إعادة التشغيل!\n\n"
         "*الأوامر السريعة (تعمل دائماً حتى بدون AI):*\n"
+        "• `/wa` `/tg` `/connect` — ربط واتساب، تيليجرام، والمنصات عند الطلب\n"
+        "• `/apk` — بناء تطبيقات أندرويد (.apk / .zip) بأخف أداة\n"
         "• `/voice` — إعدادات الصوت والرد الصوتي (STT + TTS)\n"
         "• `/role [auto|dev|designer|marketer|general]` — تحديد التخصص والصلاحيات\n"
         "• `/skills` — إدارة المهارات المخصصة الخفيفة\n"
@@ -3475,6 +4157,12 @@ def execute_agent_tool(tool_name, args, target=None, role="general"):
         ok_v, msg_v = send_file_msg(target, tts_p, caption=spoken, media_type="voice")
         return ("VOICE_SENT_OK" if ok_v else msg_v), False
 
+    if name == "social_bridge":
+        return handle_social_bridge_tool(args, target=target), False
+
+    if name == "apk_toolchain":
+        return handle_apk_toolchain_tool(args, target=target), False
+
     return f"أداة غير معروفة: {tool_name}", False
 
 HUMAN_TOOL_LABELS = {
@@ -3492,6 +4180,8 @@ HUMAN_TOOL_LABELS = {
     "web_fetch": "📄 جارٍ قراءة الصفحة من الإنترنت...",
     "send_file": "📤 جارٍ إرسال الملف...",
     "send_voice": "🎙️ جارٍ تجهيز الرد الصوتي...",
+    "social_bridge": "🔗 جارٍ تجهيز ربط المنصة...",
+    "apk_toolchain": "📱 جارٍ فحص/بناء مشروع أندرويد...",
 }
 
 # ==================== فقاعة التفاعل الحية ====================
@@ -3955,6 +4645,131 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
             send_text_msg(target, f"🎉 تم ربط الصوت بنجاح عبر `{sp}` (`{chosen_m}`)! جرّب إرسال رسالة صوتية الآن 🎙️", live=False)
             return True
 
+    if mode == "wa_wizard":
+        step = st.get("step"); t = text.strip()
+        if step == "choose":
+            if t in ("2", "qr", "QR"):
+                interactive_state.pop(target, None)
+                bubble = LiveBubble(target, header="📱 *جارٍ تجهيز QR Code لواتساب...*")
+                bubble.start("تشغيل جسر واتساب الخفيف (Baileys)...")
+                ok_b, msg_b = ensure_wa_bridge_ready()
+                if not ok_b:
+                    bubble.finish(msg_b); return True
+                for _ in range(10):
+                    try:
+                        _, st_d = bridge_http_call(WA_BRIDGE_PORT, "/status")
+                        if st_d.get("connected"):
+                            bubble.finish("✅ *واتساب مربوط بالفعل!* يمكنك الآن سؤالي عن رسائلك أو إرسال رسالة."); return True
+                        if st_d.get("qr_ready"):
+                            st_c, raw = bridge_http_call(WA_BRIDGE_PORT, "/qr.png")
+                            if st_c == 200 and isinstance(raw, (bytes, bytearray)):
+                                qrp = os.path.join(FILES_DIR, f"wa_qr_{int(time.time())}.png")
+                                with open(qrp, "wb") as f: f.write(raw)
+                                bubble.discard()
+                                send_file_msg(target, qrp, caption="📱 امسح هذا الـ QR Code من واتساب ← الأجهزة المرتبطة ← ربط جهاز")
+                                return True
+                    except Exception:
+                        pass
+                    time.sleep(1.2)
+                bubble.finish("⚠️ لم يجهز الـ QR بعد. أعد إرسال `/wa qr` بعد لحظات.")
+                return True
+            phone = re.sub(r"\D", "", t)
+            if len(phone) < 8:
+                send_text_msg(target, "⚠️ أرسل رقمك مع رمز الدولة (أرقام فقط، مثل `96777xxxxxxx`) أو أرسل `2` لـ QR Code:", live=False)
+                return True
+            interactive_state.pop(target, None)
+            bubble = LiveBubble(target, header="📱 *جارٍ استخراج كود ربط واتساب...*")
+            bubble.start("تشغيل جسر واتساب الخفيف وطلب كود الاقتران...")
+            ok_b, msg_b = ensure_wa_bridge_ready()
+            if not ok_b:
+                bubble.finish(msg_b); return True
+            time.sleep(1.5)
+            try:
+                _, res = bridge_http_call(WA_BRIDGE_PORT, "/pair", "POST", {"phone": phone})
+                if res.get("ok") and res.get("code"):
+                    bubble.finish(
+                        f"🔑 *كود ربط واتساب الخاص بك:* `{res['code']}`\n\n"
+                        "افتح واتساب على هاتفك ← *الأجهزة المرتبطة* ← *ربط جهاز* ← *الربط برقم الهاتف* وأدخل الكود.\n"
+                        "بعدها أرسل `/wa status` أو اطلب مني قراءة رسائلك!"
+                    )
+                else:
+                    bubble.finish(f"⚠️ تعذر توليد كود الاقتران: {res.get('error', res)}\n💡 _يمكنك المحاولة عبر QR Code بإرسال `/wa qr`_")
+            except Exception as e:
+                bubble.finish(format_user_error("تعذر ربط واتساب", e))
+            return True
+
+    if mode == "tg_wizard":
+        step = st.get("step"); t = text.strip()
+        if step == "choose":
+            if t == "2":
+                interactive_state.pop(target, None)
+                bubble = LiveBubble(target, header="✈️ *جارٍ تجهيز QR Code لتيليجرام...*")
+                bubble.start("تشغيل Telegram Web (بدون ApiKey/ApiHash)...")
+                ok_b, msg_b = ensure_tg_web_bridge_ready()
+                if not ok_b:
+                    bubble.finish(msg_b); return True
+                try:
+                    st_c, raw = bridge_http_call(TG_BRIDGE_PORT, "/qr.png")
+                    if st_c == 200 and isinstance(raw, (bytes, bytearray)):
+                        qrp = os.path.join(FILES_DIR, f"tg_qr_{int(time.time())}.png")
+                        with open(qrp, "wb") as f: f.write(raw)
+                        bubble.discard()
+                        send_file_msg(target, qrp, caption="📱 امسح هذا الـ QR Code من تيليجرام ← الإعدادات ← الأجهزة ← ربط جهاز مكتبي")
+                        return True
+                except Exception as e:
+                    bubble.finish(format_user_error("تعذر جلب QR تيليجرام", e))
+                return True
+            if t == "1":
+                st["step"] = "phone"
+                send_text_msg(target, "📞 أرسل رقم هاتفك في تيليجرام مع رمز الدولة (مثل `+96777xxxxxxx`):", live=False)
+                return True
+            send_text_msg(target, "اختر `1` (برقم الهاتف) أو `2` (QR Code) أو `/cancel`:", live=False)
+            return True
+        if step == "phone":
+            bubble = LiveBubble(target, header="✈️ *جارٍ إرسال كود التحقق لتيليجرام...*")
+            bubble.start("فتح جلسة Telegram Web وإدخال الرقم...")
+            ok_b, msg_b = ensure_tg_web_bridge_ready()
+            if not ok_b:
+                interactive_state.pop(target, None); bubble.finish(msg_b); return True
+            try:
+                _, res = bridge_http_call(TG_BRIDGE_PORT, "/send_code", "POST", {"phone": t}, timeout=45)
+                if res.get("ok"):
+                    st["step"] = "code"
+                    bubble.finish("📩 *تم إرسال كود التحقق إلى حسابك في تيليجرام!*\nأرسل الآن **كود التحقق**:")
+                else:
+                    interactive_state.pop(target, None)
+                    bubble.finish(f"⚠️ تعذر إرسال الكود: {res.get('error', res)}")
+            except Exception as e:
+                interactive_state.pop(target, None)
+                bubble.finish(format_user_error("فشل إرسال كود تيليجرام", e))
+            return True
+        if step == "code":
+            try:
+                _, res = bridge_http_call(TG_BRIDGE_PORT, "/verify_code", "POST", {"code": t}, timeout=30)
+                if res.get("connected"):
+                    interactive_state.pop(target, None)
+                    send_text_msg(target, "🎉 *تم ربط حساب تيليجرام بنجاح!* يمكنك الآن سؤالي عن محادثاتك أو إرسال رسائل.", live=False)
+                elif res.get("step") == "2fa_needed":
+                    st["step"] = "2fa"
+                    send_text_msg(target, "🔐 الحساب محمي بكلمة مرور التحقق بخطوتين (2FA). أرسل **كلمة المرور** الآن:", live=False)
+                else:
+                    send_text_msg(target, "⚠️ لم يكتمل الدخول بعد. تأكد من الكود وأرسله مجدداً (أو `/cancel`):", live=False)
+            except Exception as e:
+                interactive_state.pop(target, None)
+                send_text_msg(target, format_user_error("فشل التحقق", e), live=False)
+            return True
+        if step == "2fa":
+            interactive_state.pop(target, None)
+            try:
+                _, res = bridge_http_call(TG_BRIDGE_PORT, "/verify_2fa", "POST", {"password": t}, timeout=30)
+                if res.get("connected"):
+                    send_text_msg(target, "🎉 *تم تأكيد كلمة المرور وربط تيليجرام بنجاح!*", live=False)
+                else:
+                    send_text_msg(target, "⚠️ كلمة المرور غير صحيحة أو انتهت الجلسة. جرّب `/tg` من جديد.", live=False)
+            except Exception as e:
+                send_text_msg(target, format_user_error("فشل التحقق الثنائي", e), live=False)
+            return True
+
     return False
 
 def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="", inline_data_url=None):
@@ -3966,6 +4781,61 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
     if cmd in ("/start", "/help"):
         react_msg(target, item_id, "👍", add=True)
         send_long_reply(target, welcome_text(cfg))
+        return True
+
+    if cmd == "/wa":
+        if rest.lower() in ("qr", "status", "chats", "logout"):
+            res = handle_social_bridge_tool({"platform": "whatsapp", "action": rest.lower()}, target=target)
+            if not res.startswith("✅"):
+                send_long_reply(target, res)
+            return True
+        if rest and re.sub(r"\D", "", rest):
+            interactive_state[target] = {"mode": "wa_wizard", "step": "choose"}
+            return handle_interactive_followup(target, item_id, rest)
+        interactive_state[target] = {"mode": "wa_wizard", "step": "choose"}
+        send_text_msg(
+            target,
+            "💬 *ربط واتساب (WhatsApp Web) — خفيف وسريع بدون متصفح*\n\n"
+            "1️⃣ *الأسهل:* أرسل رقم هاتفك الآن مع رمز الدولة (مثال: `96777xxxxxxx`) وسأعطيك كود الربط المكون من 8 أرقام.\n"
+            "2️⃣ *الطريقة الثانية:* أرسل `2` للحصول على **QR Code** ومسحه من هاتفك.\n\n"
+            "_(أو `/cancel` للإلغاء)_",
+            live=False,
+        )
+        return True
+
+    if cmd == "/tg":
+        if rest.lower() in ("qr", "status", "chats"):
+            res = handle_social_bridge_tool({"platform": "telegram", "action": rest.lower()}, target=target)
+            if not res.startswith("✅"):
+                send_long_reply(target, res)
+            return True
+        env = detect_runtime_env()
+        ram_warn = "\n⚠️ _ملاحظة لجهازك: الذاكرة منخفضة نسبياً، إذا ثقل المتصفح يمكنك استخدام Bot Token أو ApiId._" if (env["is_termux"] or env["ram_mb"] < 1500) else ""
+        interactive_state[target] = {"mode": "tg_wizard", "step": "choose"}
+        send_text_msg(
+            target,
+            "✈️ *ربط تيليجرام (بدون ApiKey / ApiHash)*\n\n"
+            "1️⃣ *الطريقة الأسهل:* الربط برقم الهاتف (أطلب منك الرقم ← كود التحقق ← كلمة المرور 2FA).\n"
+            "2️⃣ *الطريقة الثانية:* إرسال **QR Code** لمسحه من تطبيق تيليجرام."
+            f"{ram_warn}\n\nاختر `1` أو `2` (أو `/cancel` للإلغاء):",
+            live=False,
+        )
+        return True
+
+    if cmd == "/connect":
+        send_long_reply(target, social_connect_guide(rest or "all"))
+        return True
+
+    if cmd == "/apk":
+        if rest.lower() == "setup":
+            send_long_reply(target, handle_apk_toolchain_tool({"action": "setup_light"}, target=target))
+            return True
+        info_txt = handle_apk_toolchain_tool({"action": "check_env"}, target=target)
+        send_long_reply(
+            target,
+            f"📱 *بيئة بناء أندرويد (APK) على جهازك:*\n```json\n{info_txt}\n```\n"
+            "💡 _اكتب فكرة تطبيق الأندرويد الذي تريده وسأبنيه لك بأخف أداة وأرسله بصيغة `.apk` أو `.zip`!_"
+        )
         return True
 
     if cmd == "/voice":
@@ -4785,7 +5655,7 @@ def process_chat_item(achat):
         if text.startswith("/"):
             cmd0 = text.split()[0].lower()
             if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
-                        "/mymodel", "/model", "/update", "/voice", "/role", "/skills", "/remember", "/jobs", "/usage",
+                        "/mymodel", "/model", "/update", "/wa", "/tg", "/connect", "/apk", "/voice", "/role", "/skills", "/remember", "/jobs", "/usage",
                         "/backup", "/restore", "/restoresys", "/add", "/rename",
                         "/rebio", "/bio", "/desc", "/setbio", "/rephoto", "/avatar",
                         "/mood", "/providers", "/send", "/sendfile", "/getfile", "/files",
@@ -4930,6 +5800,8 @@ def main():
     os.makedirs(PROJECTS_DIR, exist_ok=True)
     os.makedirs(FILES_DIR, exist_ok=True)
     os.makedirs(SKILLS_DIR, exist_ok=True)
+    os.makedirs(BRIDGES_DIR, exist_ok=True)
+    os.makedirs(TOOLCHAINS_DIR, exist_ok=True)
     load_histories()
     ensure_system_backup()
 
