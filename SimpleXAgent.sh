@@ -569,7 +569,9 @@ import base64
 import collections
 import concurrent.futures
 import glob
+import hashlib
 import html as html_mod
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -666,6 +668,17 @@ DEFAULT_CONFIG = {
     "custom_system_prompt": "",
     "active_provider": None,
     "saved_providers": [],
+    "voice": {
+        "stt_provider": "auto",      # auto | gemini | groq | openai | custom | off
+        "stt_api_key": "",
+        "stt_endpoint": "",
+        "stt_model": "",
+        "stt_headers": {},
+        "tts_provider": "edge",      # edge | openai | off
+        "tts_voice": "ar-SA-HamedNeural",
+        "tts_reply_mode": "auto",    # auto | always | never
+        "call_public_url": "",
+    },
 }
 
 def atomic_write_json(path, data, mode=0o600):
@@ -2456,6 +2469,452 @@ def smart_split_message(text, max_chars=MAX_MSG_CHARS):
         chunks.append(remaining)
     return chunks
 
+
+# ==================== نظام الصوت الذكي (STT / TTS) وتمييز الملفات الصوتية ====================
+WORK_AUDIO_NAME_RE = re.compile(
+    r"(?:song|music|track|album|remix|beat|instrumental|podcast|nasheed|quran|ringtone|"
+    r"أغنية|اغنية|موسيقى|شيلة|أنشودة|انشودة|تلاوة|قرآن|بودكاست|نغمة|ريمكس)",
+    re.I,
+)
+WORK_AUDIO_CAPTION_RE = re.compile(
+    r"(?:احفظ|خزن|حول|حوّل|قص|اقطع|ادمج|اضغط|صيغة|mp3|wav|flac|ffmpeg|أغنية|اغنية|موسيقى|ملف|تحليل الصوت)",
+    re.I,
+)
+
+def probe_audio_info(file_path):
+    info = {"duration": None, "codec": "", "bitrate": "", "size": 0}
+    try:
+        info["size"] = os.path.getsize(file_path)
+    except Exception:
+        pass
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            p = subprocess.run(
+                [ffprobe_bin, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", file_path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6,
+            )
+            if p.returncode == 0:
+                j = json.loads(p.stdout.decode("utf-8", errors="replace"))
+                fmt = j.get("format") or {}
+                if fmt.get("duration"):
+                    info["duration"] = float(fmt["duration"])
+                if fmt.get("bit_rate"):
+                    info["bitrate"] = f"{int(fmt['bit_rate']) // 1000} kbps"
+                streams = j.get("streams") or []
+                if streams:
+                    info["codec"] = streams[0].get("codec_name") or ""
+        except Exception:
+            pass
+    return info
+
+def classify_audio_file(file_path, mtype="file", caption="", file_name=""):
+    """
+    يميز بدقة بين:
+    - 'voice_note': رسالة صوتية / أمر كلامي موجّه للوكيل
+    - 'work_audio': ملف عمل صوتي (أغنية، MP3 طويل، بودكاست، ملف للمعالجة)
+    """
+    fname = file_name or os.path.basename(file_path)
+    ext = os.path.splitext(fname.lower())[1]
+    cap = (caption or "").strip()
+    info = probe_audio_info(file_path)
+    dur = info.get("duration")
+    sz = info.get("size") or 0
+
+    # إذا كتب المستخدم طلباً صريحاً للتعامل معه كملف عمل/أغنية
+    if cap and WORK_AUDIO_CAPTION_RE.search(cap):
+        return "work_audio", info
+
+    # إذا كان مرسلاً كـ voice note مباشرة من مايك SimpleX
+    if mtype == "voice":
+        if dur is not None and dur > 180:
+            return "work_audio", info
+        return "voice_note", info
+
+    # ملفات الأغاني والموسيقى أو MP3/FLAC الكبيرة
+    if WORK_AUDIO_NAME_RE.search(fname):
+        return "work_audio", info
+    if dur is not None:
+        if dur > 120:
+            return "work_audio", info
+    elif sz > 1.8 * 1024 * 1024:
+        return "work_audio", info
+
+    if ext in (".mp3", ".flac", ".aac") and sz > 600 * 1024 and not cap:
+        return "work_audio", info
+
+    if ext in (".ogg", ".oga", ".opus", ".m4a", ".wav") and sz <= 1.8 * 1024 * 1024:
+        return "voice_note", info
+
+    return ("work_audio" if ext in (".mp3", ".flac") else "voice_note"), info
+
+def resolve_voice_stt_provider(cfg):
+    vcfg = cfg.get("voice") or {}
+    stype = (vcfg.get("stt_provider") or "auto").lower()
+    skey = (vcfg.get("stt_api_key") or "").strip()
+    sep = (vcfg.get("stt_endpoint") or "").strip()
+    smod = (vcfg.get("stt_model") or "").strip()
+    shdr = vcfg.get("stt_headers") or {}
+
+    if stype == "off":
+        return None
+
+    if stype == "auto":
+        # 1) إذا كان المستخدم أضاف مفتاحاً في /voice
+        if skey:
+            stype = "groq" if skey.startswith("gsk_") else ("openai" if skey.startswith("sk-") else "gemini")
+        else:
+            # 2) محاولة الاستفادة من المزود النشط أو المحفوظ تلقائياً
+            cands = []
+            if cfg.get("active_provider"):
+                cands.append(cfg["active_provider"])
+            cands.extend(cfg.get("saved_providers") or [])
+            for p in cands:
+                pt = (p.get("type") or "").lower()
+                pk = (p.get("api_key") or "").strip()
+                ep = (p.get("endpoint") or "").lower()
+                if not pk:
+                    continue
+                if pt == "gemini":
+                    return {"type": "gemini", "api_key": pk, "model": p.get("model") or "gemini-2.5-flash", "endpoint": ""}
+                if "groq.com" in ep or pk.startswith("gsk_"):
+                    return {"type": "groq", "api_key": pk, "model": "whisper-large-v3-turbo", "endpoint": "https://api.groq.com/openai/v1/audio/transcriptions"}
+                if pt == "openai" and "openai.com" in ep:
+                    return {"type": "openai", "api_key": pk, "model": "whisper-1", "endpoint": "https://api.openai.com/v1/audio/transcriptions"}
+            return None
+
+    return {"type": stype, "api_key": skey, "endpoint": sep, "model": smod, "headers": shdr}
+
+def build_multipart_form(fields, file_field, filename, file_bytes, mime_type):
+    boundary = f"----SimplexAgentBoundary{random.randint(100000, 999999)}"
+    parts = []
+    for k, v in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8"))
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\n"
+        f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
+    )
+    parts.append(file_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+def audio_mime_for_ext(path):
+    ext = os.path.splitext(path.lower())[1]
+    return {
+        ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/opus",
+        ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+        ".aac": "audio/aac", ".flac": "audio/flac", ".webm": "audio/webm",
+    }.get(ext, "audio/ogg")
+
+def transcribe_audio_file(file_path, cfg):
+    prov = resolve_voice_stt_provider(cfg)
+    if not prov or not prov.get("api_key"):
+        raise AIError(
+            "لم يتم ضبط مزود تحويل الصوت إلى نص (STT) بعد.",
+            hint="اربط Gemini أو Groq Whisper أو OpenAI أو Custom عبر الأمر `/voice`.",
+        )
+    ptype = prov["type"]
+    api_key = prov["api_key"]
+    with open(file_path, "rb") as f:
+        raw_bytes = f.read()
+    mime = audio_mime_for_ext(file_path)
+    fname = os.path.basename(file_path)
+
+    if ptype == "gemini":
+        model = prov.get("model") or "gemini-2.5-flash"
+        ep = prov.get("endpoint") or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "انسخ الكلام المنطوق في هذا المقطع الصوتي بدقة حرفية وبنفس لغته بدون أي مقدمات أو تعليقات إضافية."},
+                    {"inline_data": {"mime_type": mime, "data": b64}},
+                ],
+            }],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1024},
+        }
+        status, body = http_request_raw(ep, "POST", {"Content-Type": "application/json", "x-goog-api-key": api_key}, json.dumps(payload).encode("utf-8"), timeout=60)
+        if status < 200 or status >= 300:
+            raise AIError(f"Gemini Audio HTTP {status}: {body[:200]}", status=status)
+        data = json.loads(body)
+        cands = data.get("candidates") or []
+        parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+        txt = "".join(p.get("text", "") for p in parts).strip()
+        if not txt:
+            raise AIError("لم يرجع Gemini نصاً من الملف الصوتي.")
+        return txt
+
+    # Groq / OpenAI / Custom Whisper-compatible multipart endpoint
+    if ptype == "groq":
+        ep = prov.get("endpoint") or "https://api.groq.com/openai/v1/audio/transcriptions"
+        model = prov.get("model") or "whisper-large-v3-turbo"
+    elif ptype == "openai":
+        ep = prov.get("endpoint") or "https://api.openai.com/v1/audio/transcriptions"
+        model = prov.get("model") or "whisper-1"
+    else:
+        ep = prov.get("endpoint") or ""
+        model = prov.get("model") or "whisper-1"
+        if not ep:
+            raise AIError("رابط Custom STT Endpoint غير محدد في `/voice`.")
+
+    fields = {"model": model, "response_format": "json"}
+    body_bytes, ctype = build_multipart_form(fields, "file", fname, raw_bytes, mime)
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": ctype, "User-Agent": BROWSER_UA}
+    for k, v in (prov.get("headers") or {}).items():
+        if k.lower() not in ("host", "content-length", "content-type"):
+            headers[k] = v
+    status, body = http_request_raw(ep, "POST", headers, body_bytes, timeout=60)
+    if status < 200 or status >= 300:
+        raise AIError(f"STT HTTP {status}: {body[:220]}", status=status)
+    try:
+        j = json.loads(body)
+        txt = (j.get("text") or j.get("transcript") or j.get("result") or "").strip()
+        if txt:
+            return txt
+    except Exception:
+        if body.strip():
+            return body.strip()[:2000]
+    raise AIError("استجابة فارغة من محرك تحويل الصوت.")
+
+def clean_text_for_tts(text):
+    t = re.sub(r"```[\s\S]*?```", " (تم إرفاق كود في الرسالة النصية) ", text or "")
+    t = re.sub(r"`([^`]+)`", r"\1", t)
+    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"[*_#>~•]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:1400]
+
+def synthesize_tts_audio(text, cfg):
+    vcfg = cfg.get("voice") or {}
+    tprov = (vcfg.get("tts_provider") or "edge").lower()
+    if tprov == "off":
+        return None
+    spoken = clean_text_for_tts(text)
+    if not spoken:
+        return None
+    out_mp3 = os.path.join(FILES_DIR, f"tts_{int(time.time())}_{random.randint(100,999)}.mp3")
+    voice_name = vcfg.get("tts_voice") or "ar-SA-HamedNeural"
+    if not re.search(r"[\u0600-\u06FF]", spoken) and voice_name.startswith("ar-"):
+        voice_name = "en-US-AndrewNeural"
+
+    if tprov == "edge":
+        edge_bin = shutil.which("edge-tts")
+        cmd = [edge_bin] if edge_bin else [sys.executable, "-m", "edge_tts"]
+        try:
+            p = subprocess.run(cmd + ["--voice", voice_name, "--text", spoken, "--write-media", out_mp3], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if p.returncode == 0 and os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 200:
+                return out_mp3
+        except Exception:
+            pass
+        return None
+
+    if tprov == "openai":
+        skey = (vcfg.get("stt_api_key") or "").strip() or ((cfg.get("active_provider") or {}).get("api_key") or "")
+        if not skey:
+            return None
+        payload = {"model": "gpt-4o-mini-tts", "input": spoken, "voice": vcfg.get("tts_voice") or "alloy"}
+        status, body = http_request_raw(
+            "https://api.openai.com/v1/audio/speech", "POST",
+            {"Authorization": f"Bearer {skey}", "Content-Type": "application/json"},
+            json.dumps(payload).encode("utf-8"), timeout=30,
+        )
+        # Note: http_request_raw decodes utf-8, so use curl directly for binary audio
+        curl_bin = shutil.which("curl")
+        if curl_bin:
+            p = subprocess.run(
+                [curl_bin, "-fsSL", "-X", "POST", "https://api.openai.com/v1/audio/speech",
+                 "-H", f"Authorization: Bearer {skey}", "-H", "Content-Type: application/json",
+                 "-d", json.dumps(payload), "-o", out_mp3],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+            )
+            if p.returncode == 0 and os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 200:
+                return out_mp3
+    return None
+
+# ==================== خادم المكالمات الحية المدمج (Live Call Bridge) ====================
+call_tokens = {}  # token -> {"expires": ts, "target": target}
+call_server_started = [False]
+
+LIVE_CALL_HTML = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>مكالمة حية مع وكيلك الذكي</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:20px;padding:24px;max-width:440px;width:100%;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.4)}
+  .orb{width:110px;height:110px;border-radius:50%;margin:18px auto;background:radial-gradient(circle,#38bdf8,#0284c7);display:flex;align-items:center;justify-content:center;font-size:40px;transition:transform .2s,box-shadow .2s}
+  .orb.live{animation:pulse 1.5s infinite;box-shadow:0 0 35px rgba(56,189,248,.6)}
+  @keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}}
+  button{background:#0284c7;color:#fff;border:0;border-radius:12px;padding:14px 22px;font-size:16px;font-weight:700;cursor:pointer;width:100%;margin-top:12px}
+  button.end{background:#dc2626}
+  .log{margin-top:16px;text-align:right;background:#0f172a;border-radius:12px;padding:12px;max-height:200px;overflow-y:auto;font-size:13px;line-height:1.6;color:#cbd5e1}
+  .status{color:#94a3b8;font-size:14px;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>🎙️ مكالمة حية مع وكيلك</h2>
+  <div id="orb" class="orb">🤖</div>
+  <div id="status" class="status">جاهز لبدء المكالمة (يدعم المقاطعة الفورية)</div>
+  <button id="btnStart" onclick="startCall()">بدء المكالمة الآن</button>
+  <button id="btnStop" class="end" onclick="endCall()" style="display:none">إنهاء المكالمة</button>
+  <div id="log" class="log"></div>
+</div>
+<script>
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+let ws = null, audioCtx = null, mediaStream = null, processor = null, playQueueTime = 0, activeSources = [];
+
+function addLog(t){ const d=document.getElementById("log"); d.innerHTML += "<div>"+t+"</div>"; d.scrollTop=d.scrollHeight; }
+function setStatus(t){ document.getElementById("status").textContent = t; }
+function stopPlayback(){ activeSources.forEach(s=>{try{s.stop()}catch(e){}}); activeSources=[]; playQueueTime=audioCtx?audioCtx.currentTime:0; }
+
+async function startCall(){
+  const cfgRes = await fetch("/call-config?token="+encodeURIComponent(TOKEN));
+  if(!cfgRes.ok){ setStatus("انتهت صلاحية رابط المكالمة."); return; }
+  const cfg = await cfgRes.json();
+  if(!cfg.gemini_key){
+    setStatus("يرجى ربط مفتاح Gemini عبر /voice gemini لبدء المكالمة الحية الفائقة السرعة.");
+    return;
+  }
+  document.getElementById("btnStart").style.display="none";
+  document.getElementById("btnStop").style.display="block";
+  document.getElementById("orb").classList.add("live");
+  setStatus("جارٍ الاتصال بـ Gemini Live...");
+
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
+  mediaStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  const wsUrl = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + encodeURIComponent(cfg.gemini_key);
+  ws = new WebSocket(wsUrl);
+
+  ws.onopen = () => {
+    setStatus("🟢 متصل — تحدث بحرية (يمكنك المقاطعة في أي لحظة)");
+    ws.send(JSON.stringify({
+      setup: {
+        model: "models/" + (cfg.live_model || "gemini-2.5-flash-native-audio-preview-12-2025"),
+        generationConfig: { responseModalities: ["AUDIO"] },
+        systemInstruction: { parts: [{ text: cfg.system_prompt || "أنت وكيل ذكي شخصي تتحدث بالعربية بطلاقة واختصار وود." }] }
+      }
+    }));
+    const src = audioCtx.createMediaStreamSource(mediaStream);
+    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    src.connect(processor); processor.connect(audioCtx.destination);
+    processor.onaudioprocess = (e) => {
+      if(!ws || ws.readyState !== 1) return;
+      const inp = e.inputBuffer.getChannelData(0);
+      const pcm = new Int16Array(inp.length);
+      for(let i=0;i<inp.length;i++){ let s=Math.max(-1,Math.min(1,inp[i])); pcm[i]=s<0?s*0x8000:s*0x7FFF; }
+      const b64 = btoa(String.fromCharCode(...new Uint8Array(pcm.buffer)));
+      ws.send(JSON.stringify({realtimeInput:{mediaChunks:[{mimeType:"audio/pcm;rate=16000",data:b64}]}}));
+    };
+  };
+
+  ws.onmessage = async (ev) => {
+    const msg = JSON.parse(typeof ev.data === "string" ? ev.data : await ev.data.text());
+    if(msg.serverContent && msg.serverContent.interrupted){ stopPlayback(); addLog("⚡ <i>تمت المقاطعة</i>"); return; }
+    const parts = (msg.serverContent && msg.serverContent.modelTurn && msg.serverContent.modelTurn.parts) || [];
+    for(const p of parts){
+      if(p.inlineData && p.inlineData.data){
+        const raw = atob(p.inlineData.data), bytes = new Uint8Array(raw.length);
+        for(let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+        const pcm16 = new Int16Array(bytes.buffer);
+        const buf = audioCtx.createBuffer(1, pcm16.length, 24000);
+        const ch = buf.getChannelData(0);
+        for(let i=0;i<pcm16.length;i++) ch[i]=pcm16[i]/32768.0;
+        const s = audioCtx.createBufferSource(); s.buffer=buf; s.connect(audioCtx.destination);
+        const now = audioCtx.currentTime;
+        if(playQueueTime < now) playQueueTime = now;
+        s.start(playQueueTime); playQueueTime += buf.duration;
+        activeSources.push(s);
+      }
+      if(p.text) addLog("🤖 " + p.text);
+    }
+  };
+  ws.onclose = () => { setStatus("انتهت المكالمة."); endCall(); };
+}
+
+function endCall(){
+  stopPlayback();
+  if(processor){ try{processor.disconnect()}catch(e){} processor=null; }
+  if(mediaStream){ mediaStream.getTracks().forEach(t=>t.stop()); mediaStream=null; }
+  if(ws){ try{ws.close()}catch(e){} ws=null; }
+  document.getElementById("orb").classList.remove("live");
+  document.getElementById("btnStart").style.display="block";
+  document.getElementById("btnStop").style.display="none";
+}
+</script>
+</body>
+</html>"""
+
+def ensure_call_server():
+    if call_server_started[0]:
+        return PORT + 1
+    call_port = PORT + 1
+
+    class CallHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            tok = (qs.get("token") or [""])[0]
+            info = call_tokens.get(tok)
+            if not info or time.time() > info["expires"]:
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b"Forbidden or expired call token")
+                return
+            if parsed.path == "/call-config":
+                cfg = load_config()
+                vcfg = cfg.get("voice") or {}
+                gkey = (vcfg.get("stt_api_key") or "").strip()
+                if not gkey or (vcfg.get("stt_provider") not in ("auto", "gemini")):
+                    for p in ([cfg.get("active_provider")] + (cfg.get("saved_providers") or [])):
+                        if p and p.get("type") == "gemini" and p.get("api_key"):
+                            gkey = p["api_key"]; break
+                payload = {
+                    "gemini_key": gkey,
+                    "live_model": "gemini-2.5-flash-native-audio-preview-12-2025",
+                    "system_prompt": build_system_prompt(cfg, role=cfg.get("role_mode", "general"), with_tools=False),
+                }
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(LIVE_CALL_HTML.encode("utf-8"))
+
+    def _serve():
+        try:
+            srv = ThreadingHTTPServer(("0.0.0.0", call_port), CallHandler)
+            srv.serve_forever()
+        except Exception as e:
+            log(f"⚠️ Call server error: {e}")
+
+    threading.Thread(target=_serve, daemon=True).start()
+    call_server_started[0] = True
+    return call_port
+
+def create_call_link_message(target, cfg):
+    cport = ensure_call_server()
+    tok = hashlib.sha256(os.urandom(24)).hexdigest()[:20]
+    call_tokens[tok] = {"expires": time.time() + 1800, "target": target}
+    ip_local = "127.0.0.1"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5); s.connect(("8.8.8.8", 80)); ip_local = s.getsockname()[0]; s.close()
+    except Exception:
+        pass
+    pub = ((cfg.get("voice") or {}).get("call_public_url") or "").strip().rstrip("/")
+    base = pub if pub else f"http://{ip_local}:{cport}"
+    return f"{base}/?token={tok}"
+
 # ==================== عميل WebSocket لـ SimpleX ====================
 class WS:
     def __init__(self, host, port, timeout=15):
@@ -2584,6 +3043,8 @@ def welcome_text(cfg):
         "• 🛠️ *أدوات برمجية متقدمة:* تعديل جراحي (`edit_file`)، بحث بالمشروع (`grep_search`)، بحث ويب، ومهام خلفية.\n"
         "• 🧩 *قابل للتطوير والتخصيص:* اطلب `/improve` أو أضف مهارات مخصصة عبر `/skills` — وتدوم تعديلاتك حتى بعد إعادة التشغيل!\n\n"
         "*الأوامر السريعة (تعمل دائماً حتى بدون AI):*\n"
+        "• `/voice` — ربط الصوت (Gemini / Groq Whisper / OpenAI / Custom + TTS)\n"
+        "• `/call` — بدء مكالمة صوتية حية فورية بمقاطعات طبيعية\n"
         "• `/role [auto|dev|designer|marketer|general]` — تحديد التخصص والصلاحيات\n"
         "• `/skills` — إدارة المهارات المخصصة الخفيفة\n"
         "• `/remember <معلومة>` — حفظ حقيقة دائمة في ذاكرة الوكيل\n"
@@ -3342,6 +3803,64 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
             prov = {"type": data["type"], "name": f"{data['type'].upper()} ({model})", "endpoint": data["endpoint"], "api_key": data["api_key"], "model": model, "headers": {}}
             test_and_save_provider(target, item_id, prov)
             return True
+    if mode == "voice_wizard":
+        step = st.get("step"); data = st.get("data", {}); t = text.strip()
+        cfg = load_config()
+        vcfg = dict(cfg.get("voice") or {})
+        if step == "choose":
+            if "curl " in t.lower():
+                interactive_state.pop(target, None)
+                try:
+                    p = parse_curl_command(t)
+                    vcfg.update({"stt_provider": "custom", "stt_api_key": p["api_key"], "stt_endpoint": p["endpoint"], "stt_model": p.get("model") or "whisper-1", "stt_headers": p.get("headers") or {}})
+                    cfg["voice"] = vcfg; save_config(cfg)
+                    send_text_msg(target, f"✅ تم ربط Custom STT بنجاح (`{p['endpoint']}`)!", live=False)
+                except Exception as e:
+                    send_text_msg(target, format_user_error("خطأ في تحليل curl للصوت", e), live=False)
+                return True
+            pmap = {"1": "gemini", "2": "groq", "3": "openai", "4": "custom", "5": "tts_menu", "gemini": "gemini", "groq": "groq", "openai": "openai", "custom": "custom"}
+            ch = pmap.get(t.lower())
+            if not ch:
+                send_text_msg(target, "اختر رقماً من 1 إلى 5، أو الصق كود `curl` (أو `/cancel`):", live=False)
+                return True
+            if ch == "tts_menu":
+                st["step"] = "tts_choose"
+                send_text_msg(target, "🔊 *إعدادات النطق (TTS) والرد الصوتي:*\n1️⃣ تفعيل `edge-tts` المجاني (افتراضي)\n2️⃣ إيقاف الرد الصوتي (نص فقط)\n3️⃣ الرد بالصوت دائماً على كل الرسائل", live=False)
+                return True
+            data["stt_provider"] = ch
+            if ch == "custom":
+                st["step"] = "custom_ep"
+                send_text_msg(target, "🌐 أرسل رابط **Custom STT Endpoint** (متوافق مع `/audio/transcriptions`):", live=False)
+            else:
+                st["step"] = "apikey"
+                send_text_msg(target, f"🔑 أرسل مفتاح **API Key** لـ `{ch}`:", live=False)
+            return True
+        if step == "tts_choose":
+            interactive_state.pop(target, None)
+            if t == "1":
+                vcfg["tts_provider"] = "edge"; vcfg["tts_reply_mode"] = "auto"
+            elif t == "2":
+                vcfg["tts_provider"] = "off"; vcfg["tts_reply_mode"] = "never"
+            elif t == "3":
+                vcfg["tts_provider"] = "edge"; vcfg["tts_reply_mode"] = "always"
+            cfg["voice"] = vcfg; save_config(cfg)
+            send_text_msg(target, f"✅ تم تحديث إعدادات النطق: `{vcfg['tts_provider']}` | الوضع: `{vcfg['tts_reply_mode']}`", live=False)
+            return True
+        if step == "custom_ep":
+            data["stt_endpoint"] = t; st["step"] = "apikey"
+            send_text_msg(target, "🔑 أرسل مفتاح **API Key** للرابط المخصص:", live=False)
+            return True
+        if step == "apikey":
+            interactive_state.pop(target, None)
+            sp = data["stt_provider"]
+            vcfg["stt_provider"] = sp
+            vcfg["stt_api_key"] = t
+            if data.get("stt_endpoint"): vcfg["stt_endpoint"] = data["stt_endpoint"]
+            vcfg["stt_model"] = {"gemini": "gemini-2.5-flash", "groq": "whisper-large-v3-turbo", "openai": "whisper-1"}.get(sp, "whisper-1")
+            cfg["voice"] = vcfg; save_config(cfg)
+            send_text_msg(target, f"🎉 تم ربط الصوت بنجاح عبر `{sp}` (`{vcfg['stt_model']}`)! جرّب إرسال رسالة صوتية أو `/call` الآن 🎙️", live=False)
+            return True
+
     return False
 
 def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="", inline_data_url=None):
@@ -3353,6 +3872,73 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
     if cmd in ("/start", "/help"):
         react_msg(target, item_id, "👍", add=True)
         send_long_reply(target, welcome_text(cfg))
+        return True
+
+    if cmd == "/call":
+        url = create_call_link_message(target, cfg)
+        send_text_msg(
+            target,
+            f"📞 *غرفة المكالمة الحية جاهزة (مقاطعات فورية + 0% حمل على السيرفر):*\n\n"
+            f"🔗 {url}\n\n"
+            f"_(افتح الرابط من متصفح هاتفك للتحدث مباشرة مع الوكيل. صالح لمدة 30 دقيقة.)_",
+            live=False,
+        )
+        return True
+
+    if cmd == "/voice":
+        vcfg = dict(cfg.get("voice") or {})
+        if not rest:
+            interactive_state[target] = {"mode": "voice_wizard", "step": "choose", "data": {}}
+            send_text_msg(
+                target,
+                f"🎙️ *إعدادات الصوت والمكالمات*\n"
+                f"• محرك الاستماع (STT): `{vcfg.get('stt_provider', 'auto')}` ({vcfg.get('stt_model') or 'تلقائي'})\n"
+                f"• محرك النطق (TTS): `{vcfg.get('tts_provider', 'edge')}` | وضع الرد: `{vcfg.get('tts_reply_mode', 'auto')}`\n\n"
+                "اختر الرقم المناسب أو الصق كود `curl` مباشرة:\n"
+                "1️⃣ ربط **Gemini API** (للصوت + المكالمات الحية)\n"
+                "2️⃣ ربط **Groq Whisper** (سريع ومجاني)\n"
+                "3️⃣ ربط **OpenAI Whisper**\n"
+                "4️⃣ ربط **Custom STT**\n"
+                "5️⃣ إعدادات النطق **TTS** (`edge-tts` المجاني / إيقاف)\n\n"
+                "💡 _أو اختصرها بأمر واحد: `/voice groq YOUR_KEY` أو `/voice gemini YOUR_KEY`_",
+                live=False,
+            )
+            return True
+        if "curl " in rest.lower() or rest.lower().startswith("curl"):
+            try:
+                p = parse_curl_command(rest)
+                vcfg.update({"stt_provider": "custom", "stt_api_key": p["api_key"], "stt_endpoint": p["endpoint"], "stt_model": p.get("model") or "whisper-1", "stt_headers": p.get("headers") or {}})
+                cfg["voice"] = vcfg; save_config(cfg)
+                send_text_msg(target, f"✅ تم ربط Custom STT: `{p['endpoint']}`", live=False)
+            except Exception as e:
+                send_text_msg(target, format_user_error("تعذر تحليل curl", e), live=False)
+            return True
+        vargs = rest.split()
+        sub = vargs[0].lower()
+        if sub in ("gemini", "groq", "openai") and len(vargs) >= 2:
+            vcfg["stt_provider"] = sub
+            vcfg["stt_api_key"] = vargs[1]
+            vcfg["stt_model"] = vargs[2] if len(vargs) > 2 else {"gemini": "gemini-2.5-flash", "groq": "whisper-large-v3-turbo", "openai": "whisper-1"}[sub]
+            cfg["voice"] = vcfg; save_config(cfg)
+            send_text_msg(target, f"✅ تم ضبط الصوت على `{sub}` (`{vcfg['stt_model']}`).", live=False)
+            return True
+        if sub == "tts" and len(vargs) >= 2:
+            vcfg["tts_provider"] = vargs[1].lower()
+            if len(vargs) > 2: vcfg["tts_voice"] = vargs[2]
+            cfg["voice"] = vcfg; save_config(cfg)
+            send_text_msg(target, f"🔊 تم ضبط النطق TTS على `{vcfg['tts_provider']}` ({vcfg.get('tts_voice')}).", live=False)
+            return True
+        if sub == "mode" and len(vargs) >= 2 and vargs[1].lower() in ("auto", "always", "never"):
+            vcfg["tts_reply_mode"] = vargs[1].lower()
+            cfg["voice"] = vcfg; save_config(cfg)
+            send_text_msg(target, f"🎚️ تم ضبط وضع الرد الصوتي على `{vcfg['tts_reply_mode']}`.", live=False)
+            return True
+        if sub == "url" and len(vargs) >= 2:
+            vcfg["call_public_url"] = vargs[1].strip()
+            cfg["voice"] = vcfg; save_config(cfg)
+            send_text_msg(target, f"🌐 تم حفظ رابط خادم المكالمات العام: `{vcfg['call_public_url']}`", live=False)
+            return True
+        send_text_msg(target, "⚠️ صيغة `/voice`: `/voice gemini KEY` | `/voice groq KEY` | `/voice tts edge` | `/voice mode auto|always|never`", live=False)
         return True
 
     if cmd == "/role":
@@ -3786,7 +4372,7 @@ def append_history(target, user_text, assistant_text, had_image=False, file_note
     save_histories()
 
 # ==================== محرك المعالجة والتفكير والأدوات المتعدد ====================
-def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False):
+def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data_url=None, attached_file=None, bypass_danger=False, from_voice=False):
     conf = pending_confirmations.get(target)
     if conf and not bypass_danger:
         if time.time() > conf["expires"]:
@@ -3951,6 +4537,11 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
         bubble.finish(f"{fallback_notice}{final_reply}")
         react_msg(target, item_id, "⏳", add=False)
         react_msg(target, item_id, "✅", add=True)
+        tts_mode = ((cfg.get("voice") or {}).get("tts_reply_mode") or "auto").lower()
+        if tts_mode == "always" or (tts_mode == "auto" and from_voice):
+            tts_path = synthesize_tts_audio(final_reply, cfg)
+            if tts_path:
+                send_file_msg(target, tts_path, caption="", media_type="voice")
     except Exception as e:
         log(f"❌ AI error: {e}")
         bubble.finish(format_user_error("تعذر إتمام الرد", e))
@@ -3996,7 +4587,32 @@ def dispatch_incoming_image(target, item_id, text, image_bytes, filename, inline
         return
     executor.submit(run_ai_job, target, item_id, text, image_bytes, filename, inline_data_url)
 
+def handle_incoming_audio(target, item_id, text, full_path, file_name, mtype):
+    kind, ainfo = classify_audio_file(full_path, mtype=mtype, caption=text, file_name=file_name)
+    if kind == "work_audio":
+        dur_s = f"{int(ainfo['duration'])}ث" if ainfo.get("duration") else "غير محدد"
+        note = f"[ملف عمل صوتي: {file_name} | المدة: {dur_s} | الصيغة: {ainfo.get('codec') or 'audio'}]"
+        attached = {"path": full_path, "name": file_name or os.path.basename(full_path), "mtype": mtype}
+        run_ai_job(target, item_id, f"{note} {text}".strip(), None, file_name, None, attached)
+        return
+    # Voice note / command: transcribe -> run_ai_job -> optional TTS reply
+    cfg = load_config()
+    react_msg(target, item_id, "👂", add=True)
+    try:
+        transcript = transcribe_audio_file(full_path, cfg)
+        react_msg(target, item_id, "👂", add=False)
+        combined_text = f"{transcript}\n({text})".strip() if text else transcript
+        send_text_msg(target, f"🎤 _سمعتُ منك:_ «{transcript}»", live=False)
+        run_ai_job(target, item_id, combined_text, from_voice=True)
+    except Exception as e:
+        react_msg(target, item_id, "👂", add=False)
+        send_text_msg(target, format_user_error("تعذر فهم الرسالة الصوتية", e), live=False)
+
 def dispatch_incoming_file(target, item_id, text, full_path, file_name, mtype):
+    ext = os.path.splitext((file_name or full_path).lower())[1]
+    if mtype == "voice" or ext in AUDIO_EXTS:
+        executor.submit(handle_incoming_audio, target, item_id, text, full_path, file_name or os.path.basename(full_path), mtype)
+        return
     attached = {"path": full_path, "name": file_name or os.path.basename(full_path), "mtype": mtype}
     executor.submit(run_ai_job, target, item_id, text, None, file_name, None, attached)
 
@@ -4054,7 +4670,7 @@ def process_chat_item(achat):
         if text.startswith("/"):
             cmd0 = text.split()[0].lower()
             if cmd0 in ("/start", "/help", "/new", "/clear", "/reset", "/status", "/models",
-                        "/mymodel", "/model", "/update", "/role", "/skills", "/remember", "/jobs", "/usage",
+                        "/mymodel", "/model", "/update", "/voice", "/call", "/role", "/skills", "/remember", "/jobs", "/usage",
                         "/backup", "/restore", "/restoresys", "/add", "/rename",
                         "/rebio", "/bio", "/desc", "/setbio", "/rephoto", "/avatar",
                         "/mood", "/providers", "/send", "/sendfile", "/getfile", "/files",
@@ -4091,8 +4707,27 @@ def handle_event(rsp):
                 welcomed_contacts.add(cid)
             if not already:
                 executor.submit(send_long_reply, ("direct", cid), welcome_text(load_config()))
+    elif t in ("rcvCallInvitation", "callInvitation", "incomingCall"):
+        cid = ((rsp.get("contact") or {}).get("contactId")) or ((rsp.get("call") or {}).get("contactId"))
+        if cid is not None and is_authorized_target(("direct", cid)):
+            cfg_c = load_config()
+            call_url = create_call_link_message(("direct", cid), cfg_c)
+            executor.submit(
+                send_text_msg, ("direct", cid),
+                f"📞 *استلمت طلب مكالمتك من SimpleX!*\n"
+                f"للتحدث صوتياً بمقاطعات فورية، افتح غرفة المكالمة المؤمّنة:\n🔗 {call_url}",
+                False,
+            )
     elif t == "newChatItems":
         for it in (rsp.get("chatItems") or []):
+            ci = it.get("chatItem") or it
+            mct = ((ci.get("content") or {}).get("msgContent") or {}).get("type") or ""
+            if "call" in str(mct).lower():
+                tgt = extract_target(it.get("chatInfo"))
+                if is_authorized_target(tgt):
+                    call_url = create_call_link_message(tgt, load_config())
+                    executor.submit(send_text_msg, tgt, f"📞 *اتصال وارد — افتح غرفة المكالمة الحية:*\n🔗 {call_url}", False)
+                    continue
             process_chat_item(it)
     elif t == "rcvFileDescrReady":
         achat = rsp.get("chatItem") or {}; ci = achat.get("chatItem") or achat
