@@ -572,8 +572,13 @@ write_agent_code() {
   local self_improved_flag="${APP_HOME}/.self_improved"
 
   if [[ "$force_rewrite" != "1" && -f "$agent_file" && -f "$self_improved_flag" ]]; then
-    ok "تم الاحتفاظ بنسخة الوكيل المطوّرة ذاتياً (لإعادة التعيين استخدم: $0 reset-code أو /restoresys)."
-    return 0
+    if [[ "$SCRIPT_PATH" -nt "$self_improved_flag" ]]; then
+      info "تم رصد نسخة أحدث من SimpleXAgent.sh — جارٍ تحديث كود الوكيل تلقائياً..."
+      rm -f "$self_improved_flag"
+    else
+      ok "تم الاحتفاظ بنسخة الوكيل المطوّرة ذاتياً (لإعادة التعيين استخدم: $0 reset-code أو /restoresys)."
+      return 0
+    fi
   fi
 
   cat > "$agent_file" <<'AGENT_PY'
@@ -3188,7 +3193,7 @@ def is_local_port_open(port):
     except Exception:
         return False
 
-def ensure_wa_bridge_ready():
+def ensure_wa_bridge_ready(on_status=None):
     env = detect_runtime_env()
     if not env["bins"]["node"] or not env["bins"]["npm"]:
         hint = "pkg install -y nodejs" if env["is_termux"] else ("brew install node" if env["os"] == "macos" else "sudo apt-get install -y nodejs npm")
@@ -3206,6 +3211,8 @@ def ensure_wa_bridge_ready():
         })
 
     if not os.path.isdir(os.path.join(wa_dir, "node_modules", "@whiskeysockets")):
+        if on_status:
+            on_status("📦 أقوم بتثبيت مكتبة Baileys و QRCode لاستخدامها في ربط واتساب بدون متصفح...")
         p = subprocess.run(["npm", "install", "--no-audit", "--no-fund", "--silent"], cwd=wa_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
         if p.returncode != 0:
             return False, f"⚠️ تعذر تثبيت مكتبة Baileys:\n{p.stderr.decode('utf-8', errors='replace')[:400]}"
@@ -3317,6 +3324,8 @@ http.createServer(async (req, res) => {
 """)
 
     if not is_local_port_open(WA_BRIDGE_PORT):
+        if on_status:
+            on_status("🚀 أقوم بتشغيل جسر واتساب المحلي وتجهيز الاتصال...")
         log_f = open(os.path.join(wa_dir, "bridge.log"), "ab")
         env_vars = dict(os.environ)
         env_vars["WA_PORT"] = str(WA_BRIDGE_PORT)
@@ -3331,7 +3340,7 @@ http.createServer(async (req, res) => {
         return False, "⚠️ تعذر تشغيل جسر واتساب المحلي. راجع `bridges/whatsapp/bridge.log`."
     return True, "ok"
 
-def ensure_tg_web_bridge_ready():
+def ensure_tg_web_bridge_ready(on_status=None):
     """جسر Telegram Web بدون ApiKey/ApiHash عبر Playwright (عند الطلب فقط)."""
     env = detect_runtime_env()
     if env["is_termux"]:
@@ -3339,9 +3348,13 @@ def ensure_tg_web_bridge_ready():
     tg_dir = os.path.join(BRIDGES_DIR, "telegram")
     os.makedirs(os.path.join(tg_dir, "profile"), exist_ok=True)
     if not env["bins"]["playwright"]:
+        if on_status:
+            on_status("📦 أقوم بتثبيت مكتبة Playwright لاستخدامها في تشغيل Telegram Web...")
         p = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--quiet", "playwright"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
         if p.returncode != 0:
             return False, "⚠️ تعذر تثبيت Playwright تلقائياً. ثبّته عبر: `pip install playwright && playwright install chromium`."
+        if on_status:
+            on_status("🌐 أقوم بتنزيل متصفح Chromium لاستخدامه في ربط حساب تيليجرام...")
         p2 = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
         if p2.returncode != 0:
             return False, "⚠️ تعذر تنزيل متصفح Chromium لـ Playwright. جرّب: `python3 -m playwright install chromium`."
@@ -3466,6 +3479,8 @@ ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 """)
 
     if not is_local_port_open(TG_BRIDGE_PORT):
+        if on_status:
+            on_status("🚀 أقوم بتشغيل جسر تيليجرام المحلي...")
         log_f = open(os.path.join(tg_dir, "bridge.log"), "ab")
         env_vars = dict(os.environ)
         env_vars["TG_PORT"] = str(TG_BRIDGE_PORT)
@@ -3520,7 +3535,7 @@ def social_connect_guide(platform_name):
         "• أي منصة أخرى: اكتب اسمها وسأبحث لك عن أخف أداة مفتوحة المصدر مناسبة لجهازك!"
     )
 
-def handle_social_bridge_tool(args, target=None):
+def handle_social_bridge_tool(args, target=None, on_status=None):
     plat = (args.get("platform") or "").strip().lower()
     act = (args.get("action") or "status").strip().lower()
     if act == "env":
@@ -3532,7 +3547,7 @@ def handle_social_bridge_tool(args, target=None):
             return social_connect_guide(plat)
 
     if plat in ("whatsapp", "wa"):
-        ok_b, msg_b = ensure_wa_bridge_ready()
+        ok_b, msg_b = ensure_wa_bridge_ready(on_status=on_status)
         if not ok_b:
             return msg_b
         if act in ("setup", "status"):
@@ -3565,7 +3580,7 @@ def handle_social_bridge_tool(args, target=None):
             return json.dumps(data, ensure_ascii=False)
 
     if plat in ("telegram", "tg"):
-        ok_b, msg_b = ensure_tg_web_bridge_ready()
+        ok_b, msg_b = ensure_tg_web_bridge_ready(on_status=on_status)
         if not ok_b:
             return msg_b
         if act in ("setup", "status"):
@@ -3749,6 +3764,7 @@ def welcome_text(cfg):
         "• `/role [auto|dev|designer|marketer|general]` — تحديد التخصص والصلاحيات\n"
         "• `/skills` — إدارة المهارات المخصصة الخفيفة\n"
         "• `/remember <معلومة>` — حفظ حقيقة دائمة في ذاكرة الوكيل\n"
+        "• `/tasks` `/speed <id>` `/cancel <id>` — متابعة المهام المتوازية، تسريعها، أو إلغاء أي مهمة\n"
         "• `/jobs` — عرض/إدارة المهام الخلفية\n"
         "• `/usage` — إحصائيات الاستهلاك وزمن الاستجابة\n"
         "• `/add` `/providers` `/model` `/models` — إدارة نماذج AI\n"
@@ -3775,8 +3791,60 @@ chat_cwds = {}
 chat_summaries = {}
 chat_histories = {}
 update_mode = {"needs_mentions": None}
-executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+executor = concurrent.futures.ThreadPoolExecutor(max_workers=24)
 uid_holder = {"uid": None}
+active_tasks_lock = threading.Lock()
+active_tasks = {}
+task_seq_counter = [0]
+
+def register_active_task(target, item_id, title, bubble=None):
+    with active_tasks_lock:
+        task_seq_counter[0] += 1
+        tid = f"t{task_seq_counter[0]}"
+        task = {
+            "id": tid,
+            "target": target,
+            "item_id": item_id,
+            "title": (title or "مهمة")[:45],
+            "cancel_event": threading.Event(),
+            "speed_event": threading.Event(),
+            "bubble": bubble,
+            "start_ts": time.time(),
+            "status": "running",
+        }
+        active_tasks[tid] = task
+        return task
+
+def unregister_active_task(tid, final_status="done"):
+    with active_tasks_lock:
+        t = active_tasks.get(tid)
+        if t:
+            t["status"] = final_status
+        if len(active_tasks) > 100:
+            done_ids = [k for k, v in active_tasks.items() if v.get("status") != "running"]
+            for k in done_ids[:-30]:
+                active_tasks.pop(k, None)
+
+def resolve_task_by_id(raw_id, target=None):
+    q = (raw_id or "").strip().lower()
+    if q and not q.startswith("t") and q.isdigit():
+        q = f"t{q}"
+    with active_tasks_lock:
+        if q and q in active_tasks:
+            t = active_tasks[q]
+            if target is None or t["target"] == target:
+                return t
+        running = [t for t in active_tasks.values() if t["status"] == "running" and (target is None or t["target"] == target)]
+        if not q and len(running) == 1:
+            return running[0]
+    return None
+
+def list_running_tasks(target=None):
+    with active_tasks_lock:
+        return [
+            dict(t) for t in active_tasks.values()
+            if t["status"] == "running" and (target is None or t["target"] == target)
+        ]
 
 def load_histories():
     if os.path.isfile(HIST_FILE):
@@ -3981,13 +4049,42 @@ def update_text_msg(target, item_id, text, live=True):
     res = _try(pref)
     return res.get("type") != "chatCmdError"
 
-def react_msg(target, item_id, emoji, add=True):
-    if not target or item_id is None:
+reaction_lock = threading.Lock()
+msg_stage_reactions = {}
+FINAL_STAGE_EMOJIS = {"✅", "🎉", "😢", "⚠️", "👍", "👌", "🧹", "🛡️"}
+
+def _send_reaction_sync(target, item_id, emoji, add=True):
+    if not target or item_id is None or not emoji:
         return
     prefix = chat_prefix(target)
     state = "on" if add else "off"
     payload = json.dumps({"type": "emoji", "emoji": emoji}, ensure_ascii=False)
-    send_cmd_bg(f"/_reaction {prefix} {item_id} {state} {payload}")
+    send_cmd(f"/_reaction {prefix} {item_id} {state} {payload}", timeout=10)
+
+def react_msg(target, item_id, emoji, add=True):
+    if not target or item_id is None or not emoji:
+        return
+    executor.submit(_send_reaction_sync, target, item_id, emoji, add)
+
+def set_stage_reaction(target, item_id, emoji):
+    if not target or item_id is None or not emoji:
+        return
+    key = (target, item_id)
+    with reaction_lock:
+        prev = msg_stage_reactions.get(key)
+        if prev == emoji:
+            return
+        if emoji in FINAL_STAGE_EMOJIS:
+            msg_stage_reactions.pop(key, None)
+        else:
+            if len(msg_stage_reactions) > 1000:
+                msg_stage_reactions.clear()
+            msg_stage_reactions[key] = emoji
+    def _apply():
+        if prev:
+            _send_reaction_sync(target, item_id, prev, add=False)
+        _send_reaction_sync(target, item_id, emoji, add=True)
+    executor.submit(_apply)
 
 def update_simplex_profile(display_name=None, bio=None, avatar_data_url=None):
     uid = uid_holder.get("uid")
@@ -4024,7 +4121,7 @@ def get_target_cwd(target):
     return APP_HOME if os.path.isdir(APP_HOME) else os.getcwd()
 
 # ==================== تنفيذ الأدوات (منفصلة في المستوى الأعلى للوضوح والتطوير الذاتي) ====================
-def execute_agent_tool(tool_name, args, target=None, role="general"):
+def execute_agent_tool(tool_name, args, target=None, role="general", on_status=None):
     name = (tool_name or "").strip().lower()
     args = args if isinstance(args, dict) else {}
     cur_cwd = get_target_cwd(target)
@@ -4158,7 +4255,7 @@ def execute_agent_tool(tool_name, args, target=None, role="general"):
         return ("VOICE_SENT_OK" if ok_v else msg_v), False
 
     if name == "social_bridge":
-        return handle_social_bridge_tool(args, target=target), False
+        return handle_social_bridge_tool(args, target=target, on_status=on_status), False
 
     if name == "apk_toolchain":
         return handle_apk_toolchain_tool(args, target=target), False
@@ -4166,27 +4263,137 @@ def execute_agent_tool(tool_name, args, target=None, role="general"):
     return f"أداة غير معروفة: {tool_name}", False
 
 HUMAN_TOOL_LABELS = {
-    "system_info": "💻 جارٍ فحص معلومات الجهاز...",
-    "list_dir": "📂 جارٍ استعراض الملفات والمجلدات...",
-    "grep_search": "🔎 جارٍ البحث داخل الملفات...",
-    "read_file": "📖 جارٍ قراءة الملف...",
-    "edit_file": "✏️ جارٍ تعديل الملف...",
-    "write_file": "📝 جارٍ كتابة الملف...",
-    "run_shell": "⚙️ جارٍ تنفيذ العملية على النظام...",
-    "start_bg_job": "🚀 جارٍ تشغيل المهمة في الخلفية...",
-    "job_status": "📊 جارٍ متابعة حالة المهمة...",
-    "stop_job": "🛑 جارٍ إيقاف المهمة...",
-    "web_search": "🌐 جارٍ البحث في الإنترنت...",
-    "web_fetch": "📄 جارٍ قراءة الصفحة من الإنترنت...",
-    "send_file": "📤 جارٍ إرسال الملف...",
-    "send_voice": "🎙️ جارٍ تجهيز الرد الصوتي...",
-    "social_bridge": "🔗 جارٍ تجهيز ربط المنصة...",
-    "apk_toolchain": "📱 جارٍ فحص/بناء مشروع أندرويد...",
+    "system_info": "💻 أقوم بفحص مواصفات جهازك وحالة النظام...",
+    "list_dir": "📂 أقوم باستعراض الملفات والمجلدات...",
+    "grep_search": "🔎 أقوم بالبحث داخل ملفات المشروع...",
+    "read_file": "📖 أقوم بقراءة الملف لفهم تفاصيله...",
+    "edit_file": "✏️ أقوم بتعديل الملف وتحديثه...",
+    "write_file": "📝 أقوم بإنشاء وحفظ الملف...",
+    "run_shell": "⚙️ أقوم بتنفيذ خطوة على النظام...",
+    "start_bg_job": "🚀 أقوم بتشغيل المهمة في الخلفية...",
+    "job_status": "📊 أقوم بفحص حالة المهام الخلفية...",
+    "stop_job": "🛑 أقوم بإيقاف المهمة الخلفية...",
+    "web_search": "🌐 أقوم بالبحث في الإنترنت...",
+    "web_fetch": "📄 أقوم بقراءة محتوى الصفحة من الإنترنت...",
+    "send_file": "📤 أقوم بإرسال الملف إليك الآن...",
+    "send_voice": "🎙️ أقوم بتجهيز وتسجيل الرد الصوتي...",
+    "social_bridge": "🔗 أقوم بتجهيز ربط المنصة...",
+    "apk_toolchain": "📱 أقوم بفحص وتجهيز بناء تطبيق أندرويد...",
 }
+
+def _extract_pkg_names(cmd_tail):
+    tokens = []
+    for tok in shlex.split(cmd_tail, posix=True):
+        if tok.startswith("-") or tok in ("install", "add", "i", "-y", "&&", ";", "||"):
+            if tok in ("&&", ";", "||"):
+                break
+            continue
+        if "=" in tok and tok.split("=", 1)[0].isupper():
+            continue
+        tokens.append(tok)
+        if len(tokens) >= 4:
+            break
+    return "، ".join(tokens)
+
+def describe_tool_action(tool_name, args):
+    name = (tool_name or "").strip().lower()
+    args = args if isinstance(args, dict) else {}
+
+    if name == "run_shell":
+        cmd = str(args.get("command") or "").strip()
+        first_line = cmd.splitlines()[0].strip() if cmd else ""
+
+        m_pip = re.search(r"(?:pip3?|python3?\s+-m\s+pip)\s+install\s+(.+)", first_line, re.I)
+        if m_pip:
+            try: pkgs = _extract_pkg_names(m_pip.group(1))
+            except Exception: pkgs = m_pip.group(1)[:40]
+            if pkgs:
+                return f"📦 أقوم بتثبيت مكتبة `{pkgs}` لاستخدامها في تنفيذ طلبك...", "📦"
+
+        m_npm = re.search(r"(?:npm|pnpm|yarn)\s+(?:install|i|add)\s+(.+)", first_line, re.I)
+        if m_npm:
+            try: pkgs = _extract_pkg_names(m_npm.group(1))
+            except Exception: pkgs = m_npm.group(1)[:40]
+            if pkgs:
+                return f"📦 أقوم بتثبيت حزمة `{pkgs}` لاستخدامها في تجهيز المشروع...", "📦"
+
+        m_sys = re.search(r"(?:pkg|apt-get|apt|brew|dnf|apk)\s+(?:install|add)\s+(.+)", first_line, re.I)
+        if m_sys:
+            try: pkgs = _extract_pkg_names(m_sys.group(1))
+            except Exception: pkgs = m_sys.group(1)[:40]
+            if pkgs:
+                return f"📦 أقوم بتثبيت أداة `{pkgs}` على النظام لاستخدامها في إتمام المهمة...", "📦"
+
+        if re.search(r"\bgit\s+clone\b", first_line, re.I):
+            return "📥 أقوم بتنزيل ملفات المشروع من المستودع...", "📥"
+        if re.search(r"\b(pytest|py_compile|unittest|npm\s+test|node\s+--check|bash\s+-n)\b", first_line, re.I):
+            return "🧪 أقوم باختبار الكود والتأكد من عمله بدون أخطاء...", "🧪"
+        m_run = re.match(r"^(?:python3?|node|bash|sh)\s+([^\s;|&]+)", first_line, re.I)
+        if m_run and not m_run.group(1).startswith("-"):
+            script_name = os.path.basename(m_run.group(1))
+            return f"▶️ أقوم بتشغيل `{script_name}` للتحقق من النتيجة...", "⚙️"
+        if re.search(r"\b(curl|wget)\b", first_line, re.I):
+            return "⬇️ أقوم بجلب البيانات المطلوبة من الإنترنت...", "⬇️"
+        if first_line:
+            return f"⚙️ أقوم بتنفيذ خطوة على النظام: `{first_line[:50]}`...", "⚙️"
+        return HUMAN_TOOL_LABELS["run_shell"], "⚙️"
+
+    if name == "write_file":
+        fname = os.path.basename(str(args.get("path") or "ملف جديد"))
+        return f"📝 أقوم بإنشاء وحفظ الملف `{fname}`...", "✍️"
+    if name == "edit_file":
+        fname = os.path.basename(str(args.get("path") or "الملف"))
+        return f"✏️ أقوم بتعديل الملف `{fname}` وتحديث محتواه...", "✍️"
+    if name == "read_file":
+        fname = os.path.basename(str(args.get("path") or "الملف"))
+        return f"📖 أقوم بقراءة الملف `{fname}` لفهم تفاصيله...", "🔎"
+    if name == "list_dir":
+        raw_p = str(args.get("path") or ".").strip()
+        dname = os.path.basename(os.path.abspath(os.path.expanduser(raw_p))) or raw_p
+        return f"📂 أقوم باستعراض الملفات والمجلدات داخل `{dname}`...", "🔎"
+    if name == "grep_search":
+        pat = str(args.get("pattern") or "")[:35]
+        return f"🔎 أقوم بالبحث عن `{pat}` داخل ملفات المشروع...", "🔎"
+    if name == "web_search":
+        q = str(args.get("query") or "")[:55]
+        return f"🌐 أقوم بالبحث في الإنترنت عن: `{q}`...", "🌐"
+    if name == "web_fetch":
+        url = str(args.get("url") or "")
+        dom = urllib.parse.urlparse(url).netloc or "الإنترنت"
+        return f"📄 أقوم بقراءة محتوى الصفحة من `{dom}`...", "🌐"
+    if name == "send_file":
+        fname = os.path.basename(str(args.get("path") or "الملف"))
+        return f"📤 أقوم بإرسال الملف `{fname}` إليك الآن...", "📤"
+    if name == "send_voice":
+        return "🎙️ أقوم بتسجيل وإرسال الرد الصوتي لك الآن...", "🎙️"
+    if name == "start_bg_job":
+        jname = str(args.get("name") or "المهمة")
+        return f"🚀 أقوم بتشغيل `{jname}` في الخلفية...", "🚀"
+    if name == "job_status":
+        return "📊 أقوم بفحص حالة المهام التي تعمل في الخلفية...", "🔎"
+    if name == "stop_job":
+        return "🛑 أقوم بإيقاف المهمة الخلفية...", "🛑"
+    if name == "system_info":
+        return "💻 أقوم بفحص مواصفات جهازك وحالة النظام...", "🔎"
+    if name == "social_bridge":
+        plat = str(args.get("platform") or "المنصة")
+        return f"🔗 أقوم بتجهيز والتعامل مع ربط `{plat}`...", "🔗"
+    if name == "apk_toolchain":
+        act_map = {
+            "check_env": "فحص بيئة بناء تطبيقات أندرويد على جهازك",
+            "setup_light": "تجهيز أدوات بناء تطبيقات أندرويد",
+            "init_light_project": "إنشاء هيكل مشروع تطبيق الأندرويد",
+            "build_light_apk": "بناء وتوقيع ملف التطبيق (APK)",
+            "package_zip": "ضغط مشروع الأندرويد في ملف ZIP",
+        }
+        act_desc = act_map.get(str(args.get("action") or "").lower(), "تجهيز مشروع أندرويد")
+        return f"📱 أقوم بـ {act_desc}...", "📱"
+
+    return HUMAN_TOOL_LABELS.get(name, "⚙️ أقوم بالعمل على طلبك..."), "⚙️"
 
 # ==================== فقاعة التفاعل الحية ====================
 class LiveBubble:
-    def __init__(self, target, header="⏳ *جارٍ العمل...*", lazy=False):
+    def __init__(self, target, header="⏳ *أعمل على طلبك الآن...*", lazy=False):
         self.target = target
         self.header = header
         self.lazy = lazy
@@ -4196,6 +4403,7 @@ class LiveBubble:
         self.last_ts = 0.0
         self.can_update = True
         self.streaming_started = False
+        self.steps = []
 
     def _ensure_started_locked(self, text):
         if self.msg_id is None and self.can_update:
@@ -4204,9 +4412,19 @@ class LiveBubble:
             self.last_ts = time.time()
             self.can_update = self.msg_id is not None
 
+    def _render_steps_locked(self):
+        visible = self.steps[-6:]
+        lines = [self.header]
+        for txt, done in visible:
+            lines.append(f"✅ {txt}" if done else txt)
+        return "\n".join(lines)
+
     def start(self, initial_step=None):
         text = initial_step or self.header
         with self.lock:
+            if initial_step:
+                self.steps = [(initial_step, False)]
+                text = self._render_steps_locked()
             if self.lazy:
                 return
             self._ensure_started_locked(text)
@@ -4219,10 +4437,24 @@ class LiveBubble:
                 self.can_update = False
 
     def push_step(self, label, mark_prev_done=True):
-        self.set_status(label, force=True)
+        if not label:
+            return
+        with self.lock:
+            if mark_prev_done and self.steps:
+                self.steps = [(t, True) for t, _ in self.steps]
+            if not self.steps or self.steps[-1][0] != label:
+                self.steps.append((label, False))
+            else:
+                self.steps[-1] = (label, False)
+            rendered = self._render_steps_locked()
+            self._flush_locked(rendered, force=True)
 
     def mark_last_done(self, suffix=""):
-        pass
+        with self.lock:
+            if self.steps:
+                t, _ = self.steps[-1]
+                self.steps[-1] = (f"{t} {suffix}".strip() if suffix else t, True)
+                self._flush_locked(self._render_steps_locked(), force=True)
 
     def set_status(self, text, force=False):
         if not text:
@@ -4347,7 +4579,7 @@ IMPROVE_INTENT_RE = re.compile(
 )
 
 def handle_self_improve(target, item_id, request_text):
-    react_msg(target, item_id, "⏳", add=True)
+    set_stage_reaction(target, item_id, "⏳")
     bubble = LiveBubble(target, header="🧩 *التطوير الذاتي الجراحي قيد التنفيذ...*")
     bubble.start("تحليل خريطة الدوال واستخراج المقاطع ذات الصلة...")
 
@@ -4385,6 +4617,7 @@ def handle_self_improve(target, item_id, request_text):
             f"--- الدوال الرئيسية المعنية بالتطوير ---\n{symbols_ctx}"
         )
 
+        set_stage_reaction(target, item_id, "🤔")
         bubble.push_step("تصميم التعديل الجراحي عبر الذكاء الاصطناعي...")
         raw_reply, _, _, _ = invoke_ai_unified(
             [{"role": "user", "content": improve_prompt}],
@@ -4400,8 +4633,7 @@ def handle_self_improve(target, item_id, request_text):
 
         if not patches:
             bubble.finish(f"💡 {explanation}\n\n_(لم يلزم تعديل أي سطر برمجي.)_")
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "✅", add=True)
+            set_stage_reaction(target, item_id, "✅")
             return
 
         combined_new = "\n".join((p.get("replace") or "") for p in patches)
@@ -4416,14 +4648,14 @@ def handle_self_improve(target, item_id, request_text):
                 f"• *التغيير المقترح:* {explanation}\n\n"
                 f"للتأكيد بوعي أرسل: `تأكيد {code}`\nأو `/cancel` للإلغاء."
             )
-            react_msg(target, item_id, "⏳", add=False)
-            react_msg(target, item_id, "🛡️", add=True)
+            set_stage_reaction(target, item_id, "🛡️")
             return
 
         # حفظ نسخة أمان سريعة قبل التطوير
         os.makedirs(BACKUP_DIR, exist_ok=True)
         shutil.copy2(__file__, os.path.join(BACKUP_DIR, "pre_improve_latest.py"))
 
+        set_stage_reaction(target, item_id, "✍️")
         bubble.push_step("تطبيق التعديل الجراحي والتحقق من صحة البناء...")
         try:
             applied = apply_surgical_patches(__file__, patches)
@@ -4451,18 +4683,17 @@ def handle_self_improve(target, item_id, request_text):
             f"🔄 _أعيد تشغيل نفسي الآن لتفعيل التحديث فوراً (ومحفوظ ضد إعادة التشغيل)..._ ⚡"
         )
         save_pending_restart_notify(target, bubble.msg_id, kind="improve")
-        react_msg(target, item_id, "⏳", add=False)
-        react_msg(target, item_id, "🎉", add=True)
+        set_stage_reaction(target, item_id, "🎉")
         time.sleep(1.0)
         save_histories()
         os.execv(sys.executable, [sys.executable] + sys.argv)
     except Exception as e:
         bubble.finish(format_user_error("تعذر إتمام التطوير الذاتي", e))
-        react_msg(target, item_id, "⏳", add=False)
-        react_msg(target, item_id, "😢", add=True)
+        set_stage_reaction(target, item_id, "😢")
 
 # ==================== معالج الأوامر الرئيسية ====================
 def test_and_save_provider(target, item_id, prov, bubble=None):
+    set_stage_reaction(target, item_id, "⏳")
     if bubble is None:
         bubble = LiveBubble(target, header="⏳ *جارٍ ربط واختبار المزود...*")
         bubble.start(f"اختبار الاتصال بـ `{prov['name']}`...")
@@ -4483,12 +4714,10 @@ def test_and_save_provider(target, item_id, prov, bubble=None):
             f"• ⚡ *زمن الاستجابة:* `{ms} ms`\n"
             f"• 💬 *رد الاختبار:* `{reply[:80]}`"
         )
-        react_msg(target, item_id, "⏳", add=False)
-        react_msg(target, item_id, "🎉", add=True)
+        set_stage_reaction(target, item_id, "🎉")
     except Exception as e:
         bubble.finish(format_user_error("فشل اختبار المزود — لم يتم حفظه", e))
-        react_msg(target, item_id, "⏳", add=False)
-        react_msg(target, item_id, "😢", add=True)
+        set_stage_reaction(target, item_id, "😢")
 
 def handle_interactive_followup(target, item_id, text, image_bytes=None, filename="", inline_data_url=None):
     st = interactive_state.get(target)
@@ -4496,6 +4725,7 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
         return False
     if text.strip().lower() in ("/cancel", "الغاء", "إلغاء"):
         interactive_state.pop(target, None)
+        set_stage_reaction(target, item_id, "👌")
         send_text_msg(target, "👌 تم إلغاء العملية الحالية.", live=False)
         return True
 
@@ -4505,6 +4735,7 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
             send_text_msg(target, "🖼️ أرسل الآن *صورة* لتعيينها صورةً للوكيل (أو `/cancel` للإلغاء).", live=False)
             return True
         interactive_state.pop(target, None)
+        set_stage_reaction(target, item_id, "⏳")
         bubble = LiveBubble(target, header="⏳ *جارٍ تحديث صورة الوكيل...*")
         bubble.start("تجهيز الصورة وضغطها لتناسب SimpleX...")
         try:
@@ -4524,6 +4755,7 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
             send_text_msg(target, "📝 أرسل الآن *الوصف الجديد* للوكيل (أو `/cancel` للإلغاء).", live=False)
             return True
         interactive_state.pop(target, None)
+        set_stage_reaction(target, item_id, "⏳")
         bubble = LiveBubble(target, header="⏳ *جارٍ تحديث وصف الوكيل...*")
         bubble.start("تحديث الوصف في SimpleX Chat...")
         ok_p, err_p = update_simplex_profile(bio=new_bio)
@@ -4627,6 +4859,7 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
             send_text_msg(target, "🔑 أرسل مفتاح **API Key** للرابط المخصص:", live=False)
             return True
         if step == "apikey":
+            set_stage_reaction(target, item_id, "⏳")
             interactive_state.pop(target, None)
             sp = data["stt_provider"]
             vcfg["stt_provider"] = sp
@@ -4642,6 +4875,7 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
                 return True
             vcfg["stt_model"] = chosen_m
             cfg["voice"] = vcfg; save_config(cfg)
+            set_stage_reaction(target, item_id, "🎉")
             send_text_msg(target, f"🎉 تم ربط الصوت بنجاح عبر `{sp}` (`{chosen_m}`)! جرّب إرسال رسالة صوتية الآن 🎙️", live=False)
             return True
 
@@ -4650,9 +4884,10 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
         if step == "choose":
             if t in ("2", "qr", "QR"):
                 interactive_state.pop(target, None)
+                set_stage_reaction(target, item_id, "⏳")
                 bubble = LiveBubble(target, header="📱 *جارٍ تجهيز QR Code لواتساب...*")
                 bubble.start("تشغيل جسر واتساب الخفيف (Baileys)...")
-                ok_b, msg_b = ensure_wa_bridge_ready()
+                ok_b, msg_b = ensure_wa_bridge_ready(on_status=bubble.push_step)
                 if not ok_b:
                     bubble.finish(msg_b); return True
                 for _ in range(10):
@@ -4678,9 +4913,10 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
                 send_text_msg(target, "⚠️ أرسل رقمك مع رمز الدولة (أرقام فقط، مثل `96777xxxxxxx`) أو أرسل `2` لـ QR Code:", live=False)
                 return True
             interactive_state.pop(target, None)
+            set_stage_reaction(target, item_id, "⏳")
             bubble = LiveBubble(target, header="📱 *جارٍ استخراج كود ربط واتساب...*")
             bubble.start("تشغيل جسر واتساب الخفيف وطلب كود الاقتران...")
-            ok_b, msg_b = ensure_wa_bridge_ready()
+            ok_b, msg_b = ensure_wa_bridge_ready(on_status=bubble.push_step)
             if not ok_b:
                 bubble.finish(msg_b); return True
             time.sleep(1.5)
@@ -4703,9 +4939,10 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
         if step == "choose":
             if t == "2":
                 interactive_state.pop(target, None)
+                set_stage_reaction(target, item_id, "⏳")
                 bubble = LiveBubble(target, header="✈️ *جارٍ تجهيز QR Code لتيليجرام...*")
                 bubble.start("تشغيل Telegram Web (بدون ApiKey/ApiHash)...")
-                ok_b, msg_b = ensure_tg_web_bridge_ready()
+                ok_b, msg_b = ensure_tg_web_bridge_ready(on_status=bubble.push_step)
                 if not ok_b:
                     bubble.finish(msg_b); return True
                 try:
@@ -4726,9 +4963,10 @@ def handle_interactive_followup(target, item_id, text, image_bytes=None, filenam
             send_text_msg(target, "اختر `1` (برقم الهاتف) أو `2` (QR Code) أو `/cancel`:", live=False)
             return True
         if step == "phone":
+            set_stage_reaction(target, item_id, "⏳")
             bubble = LiveBubble(target, header="✈️ *جارٍ إرسال كود التحقق لتيليجرام...*")
             bubble.start("فتح جلسة Telegram Web وإدخال الرقم...")
-            ok_b, msg_b = ensure_tg_web_bridge_ready()
+            ok_b, msg_b = ensure_tg_web_bridge_ready(on_status=bubble.push_step)
             if not ok_b:
                 interactive_state.pop(target, None); bubble.finish(msg_b); return True
             try:
@@ -4777,17 +5015,24 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
     cmd = parts[0].lower()
     rest = parts[1].strip() if len(parts) > 1 else ""
     cfg = load_config()
+    set_stage_reaction(target, item_id, "⏳")
 
     if cmd in ("/start", "/help"):
-        react_msg(target, item_id, "👍", add=True)
         send_long_reply(target, welcome_text(cfg))
+        set_stage_reaction(target, item_id, "👍")
         return True
 
     if cmd == "/wa":
         if rest.lower() in ("qr", "status", "chats", "logout"):
-            res = handle_social_bridge_tool({"platform": "whatsapp", "action": rest.lower()}, target=target)
-            if not res.startswith("✅"):
-                send_long_reply(target, res)
+            bubble = LiveBubble(target, header="💬 *أعمل على ربط واتساب...*")
+            bubble.start("أفحص جاهزية جسر واتساب...")
+            res = handle_social_bridge_tool({"platform": "whatsapp", "action": rest.lower()}, target=target, on_status=bubble.push_step)
+            if res.startswith("✅"):
+                bubble.discard()
+                set_stage_reaction(target, item_id, "✅")
+            else:
+                bubble.finish(res)
+                set_stage_reaction(target, item_id, "⚠️" if res.startswith("⚠️") else "✅")
             return True
         if rest and re.sub(r"\D", "", rest):
             interactive_state[target] = {"mode": "wa_wizard", "step": "choose"}
@@ -4805,9 +5050,15 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
 
     if cmd == "/tg":
         if rest.lower() in ("qr", "status", "chats"):
-            res = handle_social_bridge_tool({"platform": "telegram", "action": rest.lower()}, target=target)
-            if not res.startswith("✅"):
-                send_long_reply(target, res)
+            bubble = LiveBubble(target, header="✈️ *أعمل على ربط تيليجرام...*")
+            bubble.start("أفحص جاهزية جسر تيليجرام...")
+            res = handle_social_bridge_tool({"platform": "telegram", "action": rest.lower()}, target=target, on_status=bubble.push_step)
+            if res.startswith("✅"):
+                bubble.discard()
+                set_stage_reaction(target, item_id, "✅")
+            else:
+                bubble.finish(res)
+                set_stage_reaction(target, item_id, "⚠️" if res.startswith("⚠️") else "✅")
             return True
         env = detect_runtime_env()
         ram_warn = "\n⚠️ _ملاحظة لجهازك: الذاكرة منخفضة نسبياً، إذا ثقل المتصفح يمكنك استخدام Bot Token أو ApiId._" if (env["is_termux"] or env["ram_mb"] < 1500) else ""
@@ -4824,11 +5075,13 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
 
     if cmd == "/connect":
         send_long_reply(target, social_connect_guide(rest or "all"))
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/apk":
         if rest.lower() == "setup":
             send_long_reply(target, handle_apk_toolchain_tool({"action": "setup_light"}, target=target))
+            set_stage_reaction(target, item_id, "✅")
             return True
         info_txt = handle_apk_toolchain_tool({"action": "check_env"}, target=target)
         send_long_reply(
@@ -4836,6 +5089,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             f"📱 *بيئة بناء أندرويد (APK) على جهازك:*\n```json\n{info_txt}\n```\n"
             "💡 _اكتب فكرة تطبيق الأندرويد الذي تريده وسأبنيه لك بأخف أداة وأرسله بصيغة `.apk` أو `.zip`!_"
         )
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/voice":
@@ -4908,6 +5162,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             for rk, rv in ROLE_PROFILES.items():
                 lines.append(f"• `/role {rk}` — {rv['label']}")
             send_text_msg(target, "\n".join(lines), live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         rk = rest.lower()
         if rk in ("auto", "dev", "designer", "marketer", "general"):
@@ -4917,6 +5172,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             send_text_msg(target, f"✅ تم ضبط التخصص إلى: *{lbl}* 🚀", live=False)
         else:
             send_text_msg(target, "⚠️ القيم المتاحة: `auto`, `dev`, `designer`, `marketer`, `general`", live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/skills":
@@ -4930,6 +5186,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
                     lines.append(f"• `{s['name']}` — {s['content'][:80]}...")
                 lines.append("\n_(للإضافة: `/skills add اسم | تعليمات` | للحذف: `/skills del اسم`)_")
                 send_long_reply(target, "\n".join(lines))
+            set_stage_reaction(target, item_id, "✅")
             return True
         if rest.lower().startswith("add ") and "|" in rest:
             sname, scont = [x.strip() for x in rest[4:].split("|", 1)]
@@ -4938,6 +5195,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             with open(os.path.join(SKILLS_DIR, f"{sname}.md"), "w", encoding="utf-8") as f:
                 f.write(scont)
             send_text_msg(target, f"✅ تم حفظ المهارة `{sname}` بنجاح! ستعمل تلقائياً دون تضخيم الوكيل.", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         if rest.lower().startswith("del "):
             sname = re.sub(r"[^a-zA-Z0-9_-]", "_", rest[4:].strip())
@@ -4947,8 +5205,10 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
                 send_text_msg(target, f"🗑️ تم حذف المهارة `{sname}`.", live=False)
             else:
                 send_text_msg(target, f"⚠️ المهارة `{sname}` غير موجودة.", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         send_text_msg(target, "⚠️ استخدم `/skills add اسم | تعليمات` أو `/skills del اسم`.", live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/remember":
@@ -4959,25 +5219,80 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
                 send_text_msg(target, "🧠 الذاكرة الدائمة فارغة. أرسل `/remember <حقيقة أو تفضيل>` لحفظها.", live=False)
             else:
                 send_long_reply(target, "🧠 *الذاكرة الدائمة:*\n" + "\n".join(f"{i}. {f}" for i, f in enumerate(facts, 1)))
+            set_stage_reaction(target, item_id, "✅")
             return True
         if rest.lower() in ("clear", "reset"):
             save_user_memory({"facts": [], "prefs": {}})
             send_text_msg(target, "🧹 تم مسح الذاكرة الدائمة.", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         add_memory_fact(rest)
         send_text_msg(target, f"🧠 تم الحفظ في الذاكرة الدائمة: _{rest}_", live=False)
+        set_stage_reaction(target, item_id, "✅")
+        return True
+
+    if cmd == "/tasks":
+        running = list_running_tasks(target=target)
+        if not running:
+            send_text_msg(target, "📋 لا توجد مهام ذكاء اصطناعي قيد التنفيذ حالياً.", live=False)
+            set_stage_reaction(target, item_id, "✅")
+            return True
+        lines = [f"📋 *المهام الجارية حالياً ({len(running)}):*\n"]
+        for t in running:
+            dur = int(time.time() - t["start_ts"])
+            spd = " ⚡(مسرّعة)" if t["speed_event"].is_set() else ""
+            lines.append(f"• `{t['id']}`{spd} — _{t['title']}_ ({dur}ث)")
+        lines.append("\n💡 _لإلغاء مهمة: `/cancel <id>` | لتسريع مهمة بالتوازي: `/speed <id>`_")
+        send_long_reply(target, "\n".join(lines))
+        set_stage_reaction(target, item_id, "✅")
+        return True
+
+    if cmd == "/speed":
+        running = list_running_tasks(target=target)
+        if not rest and len(running) > 1:
+            lines = ["⚡ *حدد رقم المهمة لتسريعها بالتوازي:*\n"]
+            for t in running:
+                lines.append(f"• `/speed {t['id']}` — _{t['title']}_")
+            send_long_reply(target, "\n".join(lines))
+            set_stage_reaction(target, item_id, "👍")
+            return True
+        task = resolve_task_by_id(rest, target=target)
+        if not task or task["status"] != "running":
+            send_text_msg(target, "⚠️ لم يتم العثور على مهمة جارية بهذا المعرّف. أرسل `/tasks` لعرض المهام الجارية.", live=False)
+            set_stage_reaction(target, item_id, "⚠️")
+            return True
+        task["speed_event"].set()
+        b = task.get("bubble")
+        if b:
+            with b.lock:
+                b.header = f"⚡ *أعمل على طلبك الآن (وضع التسريع المتوازي)...* (`{task['id']}`)"
+            b.push_step("⚡ تم تفعيل وضع التسريع: أقوم بتقسيم الخطوات وتشغيلها بالتوازي...")
+        send_text_msg(target, f"⚡ تم تفعيل *وضع التسريع المتوازي* للمهمة `{task['id']}`! سيتم تنفيذ خطواتها المتعددة بالتوازي لأقصى سرعة.", live=False)
+        set_stage_reaction(target, item_id, "⚡")
         return True
 
     if cmd == "/jobs":
         if rest.lower().startswith("stop "):
             send_text_msg(target, stop_background_job(rest[5:].strip()), live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
-        send_long_reply(target, get_background_job_status(rest or None))
+        running = list_running_tasks(target=target)
+        ai_part = ""
+        if running:
+            ai_lines = [f"🤖 *مهام الوكيل الجارية ({len(running)}):*"]
+            for t in running:
+                dur = int(time.time() - t["start_ts"])
+                spd = " ⚡" if t["speed_event"].is_set() else ""
+                ai_lines.append(f"• `{t['id']}`{spd} — _{t['title']}_ ({dur}ث) | `/cancel {t['id']}` | `/speed {t['id']}`")
+            ai_part = "\n".join(ai_lines) + "\n\n"
+        send_long_reply(target, ai_part + get_background_job_status(rest or None))
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/usage":
         if not os.path.isfile(USAGE_FILE):
             send_text_msg(target, "📊 لا توجد إحصائيات استهلاك مسجلة بعد.", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         with open(USAGE_FILE, "r", encoding="utf-8") as f:
             stats = json.load(f)
@@ -4986,6 +5301,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             avg_ms = int(d["total_ms"] / max(1, d["calls"]))
             lines.append(f"• `{pname}`: طلبات `{d['calls']}` | أخطاء `{d['errors']}` | متوسط `{avg_ms} ms` | إدخال `~{d['in_chars']//4}` توكن | إخراج `~{d['out_chars']//4}` توكن")
         send_long_reply(target, "\n".join(lines))
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd in ("/send", "/sendfile", "/getfile"):
@@ -5019,22 +5335,22 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             for _, fn, sz, fp in found[:20]:
                 lines.append(f"• `{fn}` ({human_size(sz)}) — `{fp}`")
         send_long_reply(target, "\n".join(lines))
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/sysinfo":
-        react_msg(target, item_id, "⏳", add=True)
         send_long_reply(target, collect_device_info())
-        react_msg(target, item_id, "⏳", add=False)
-        react_msg(target, item_id, "✅", add=True)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/exec":
         if not rest:
             send_text_msg(target, "💻 أرسل الأمر بعد `/exec`، مثال:\n`/exec uname -a && df -h`", live=False)
+            set_stage_reaction(target, item_id, "👍")
             return True
-        react_msg(target, item_id, "⏳", add=True)
-        bubble = LiveBubble(target, header="⏳ *جارٍ تنفيذ أمر النظام...*")
-        bubble.start(f"تشغيل: `{rest[:60]}`")
+        set_stage_reaction(target, item_id, "⚙️")
+        bubble = LiveBubble(target, header="⚙️ *أعمل على تنفيذ أمر النظام...*")
+        bubble.start(f"أقوم بتشغيل الأمر: `{rest[:60]}`...")
         cur_cwd = get_target_cwd(target)
         ok_run, out, new_cwd = execute_shell_with_cwd(rest, timeout=60, cwd=cur_cwd)
         if new_cwd: chat_cwds[target] = new_cwd
@@ -5042,18 +5358,40 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             reason = out.split(":", 1)[1]
             code = str(random.randint(1000, 9999))
             pending_confirmations[target] = {"code": code, "type": "exec_cmd", "expires": time.time() + 120, "payload": rest}
-            react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🛡️", add=True)
+            set_stage_reaction(target, item_id, "🛡️")
             bubble.finish(f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n• *الأمر:* `{rest}`\n• *السبب:* {reason}\n\nللتنفيذ أرسل: `{code}`\nللإلغاء: `/cancel`")
             return True
         bubble.finish(f"{'✅' if ok_run else '⚠️'} *نتيجة الأمر* (`{rest[:50]}`):\n```\n{out}\n```")
-        react_msg(target, item_id, "⏳", add=False)
-        react_msg(target, item_id, "✅" if ok_run else "⚠️", add=True)
+        set_stage_reaction(target, item_id, "✅" if ok_run else "⚠️")
         return True
 
     if cmd == "/cancel":
-        interactive_state.pop(target, None)
-        pending_confirmations.pop(target, None)
+        if rest:
+            task = resolve_task_by_id(rest, target=target)
+            if not task or task["status"] != "running":
+                send_text_msg(target, f"⚠️ لا توجد مهمة جارية بالمعرّف `{rest}`. أرسل `/tasks` لعرض المهام.", live=False)
+                set_stage_reaction(target, item_id, "⚠️")
+                return True
+            task["cancel_event"].set()
+            task["status"] = "cancelled"
+            set_stage_reaction(task["target"], task["item_id"], "🛑")
+            b = task.get("bubble")
+            if b:
+                b.finish(f"🛑 *تم إلغاء المهمة* (`{task['id']}`).")
+            send_text_msg(target, f"🛑 تم إلغاء المهمة `{task['id']}` بنجاح.", live=False)
+            set_stage_reaction(target, item_id, "👌")
+            return True
+        had_pending = bool(interactive_state.pop(target, None) or pending_confirmations.pop(target, None))
+        running = list_running_tasks(target=target)
+        if not had_pending and running:
+            lines = ["ℹ️ لإلغاء مهمة محددة أرسل رقمها:\n"]
+            for t in running:
+                lines.append(f"• `/cancel {t['id']}` — _{t['title']}_")
+            send_long_reply(target, "\n".join(lines))
+            set_stage_reaction(target, item_id, "👍")
+            return True
         send_text_msg(target, "👌 تم إلغاء الإجراء المعلق.", live=False)
+        set_stage_reaction(target, item_id, "👌")
         return True
 
     if cmd in ("/new", "/clear", "/reset"):
@@ -5063,6 +5401,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         chat_cwds.pop(target, None)
         save_histories()
         send_text_msg(target, "🧹 *تم مسح ذاكرة المحادثة بنجاح!* ✨", live=False)
+        set_stage_reaction(target, item_id, "🧹")
         return True
 
     if cmd == "/add":
@@ -5088,16 +5427,15 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         return True
 
     if cmd == "/backup":
-        react_msg(target, item_id, "⏳", add=True)
         bubble = LiveBubble(target, header="⏳ *جارٍ النسخ الاحتياطي...*")
-        bubble.start("ضغط الإعدادات والكود وقواعد البيانات محلياً...")
+        bubble.start("أقوم بضغط الإعدادات والكود وقواعد البيانات محلياً...")
         try:
             bpath, sz_kb, removed = perform_user_backup()
             bubble.finish(f"✅ *تم إنشاء النسخة الاحتياطية!*\n• 📁 `{os.path.basename(bpath)}` (`{sz_kb} KB`) | 🧹 محذوف قديم: `{removed}`")
-            react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🎉", add=True)
+            set_stage_reaction(target, item_id, "🎉")
         except Exception as e:
             bubble.finish(format_user_error("فشل النسخ الاحتياطي", e))
-            react_msg(target, item_id, "⏳", add=False)
+            set_stage_reaction(target, item_id, "😢")
         return True
 
     if cmd in ("/restore", "/restoresys"):
@@ -5123,22 +5461,26 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
     if cmd == "/rename":
         if not rest:
             send_text_msg(target, "✏️ `/rename اسم_جديد | وصف_اختياري`", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         new_name, new_bio = [x.strip() for x in rest.split("|", 1)] if "|" in rest else (rest.strip(), None)
         ok_p, err_p = update_simplex_profile(display_name=new_name, bio=new_bio)
         if not ok_p:
             send_text_msg(target, format_user_error("تعذر التحديث", RuntimeError(err_p)), live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         cfg["bot_name"] = new_name
         if new_bio is not None: cfg["bot_bio"] = new_bio
         save_config(cfg)
         send_text_msg(target, f"🎉 تم تغيير الاسم إلى *{new_name}*", live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd in ("/rebio", "/bio", "/desc", "/setbio"):
         if not rest:
             interactive_state[target] = {"mode": "awaiting_bio"}
             send_text_msg(target, "📝 أرسل الآن **الوصف الجديد** للوكيل (أو `/cancel`):", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         ok_p, err_p = update_simplex_profile(bio=rest)
         if ok_p:
@@ -5146,6 +5488,7 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             send_text_msg(target, f"🎉 تم تحديث الوصف إلى: {rest}", live=False)
         else:
             send_text_msg(target, format_user_error("تعذر تحديث الوصف", RuntimeError(err_p)), live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd in ("/rephoto", "/avatar"):
@@ -5161,24 +5504,28 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         else:
             interactive_state[target] = {"mode": "awaiting_avatar"}
             send_text_msg(target, "🖼️ أرسل الآن الصورة لتعيينها للوكيل (أو `/cancel`):", live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/mood":
         m_map = {"مرح": "joyful", "1": "joyful", "joyful": "joyful", "محترف": "pro", "2": "pro", "pro": "pro", "تقني": "tech", "3": "tech", "tech": "tech"}
         if not rest:
             send_text_msg(target, f"🎭 الأسلوب الحالي: `{cfg.get('personality', 'joyful')}`\n• `/mood مرح` | `/mood محترف` | `/mood تقني`", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         chosen = m_map.get(rest.lower())
         if chosen: cfg["personality"] = chosen
         else: cfg["custom_system_prompt"] = rest
         save_config(cfg)
         send_text_msg(target, f"🎭 تم تحديث الأسلوب: *{rest}* ✨", live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/providers":
         if rest.lower() in ("reset", "clear", "horde"):
             cfg["active_provider"] = None; save_config(cfg)
             send_text_msg(target, "🔄 تم الرجوع إلى Ai H (Gemma 4).", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         saved = cfg.get("saved_providers") or []
         if rest.isdigit():
@@ -5188,12 +5535,14 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
                 send_text_msg(target, f"✅ تم التبديل إلى: `{saved[idx]['name']}`", live=False)
             else:
                 send_text_msg(target, "⚠️ رقم المزود غير موجود.", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         act = cfg.get("active_provider")
         lines = [f"🔌 *المزود النشط:* `{act['name'] if act else 'Ai H (Gemma 4)'}`"]
         for idx, p in enumerate(saved, 1):
             lines.append(f"{idx}. `{p['name']}` — `{p['type']}`")
         send_text_msg(target, "\n".join(lines), live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/status":
@@ -5208,11 +5557,13 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             f"• 🎭 الدور: `{cfg.get('role_mode', 'auto')}` | الأسلوب: `{cfg.get('personality', 'joyful')}`",
             live=False,
         )
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/mymodel":
         act = cfg.get("active_provider")
         send_text_msg(target, f"🤖 *النموذج الحالي:* `{(act.get('model') or act.get('name')) if act else 'Ai H (Gemma 4)'}`", live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/model":
@@ -5220,23 +5571,28 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
         act = cfg.get("active_provider")
         if not rest:
             send_text_msg(target, "أرسل `/model <الاسم>` أو `/model default`.", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         ql = rest.lower()
         if ql in ("default", "reset", "aih", "horde", "gemma4"):
             cfg["active_provider"] = None; save_config(cfg)
             send_text_msg(target, "✅ تم التبديل إلى `Ai H (Gemma 4)`", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         matched = next((p for p in saved if ql in (p.get("model") or "").lower() or ql in (p.get("name") or "").lower()), None)
         if matched:
             cfg["active_provider"] = matched; save_config(cfg)
             send_text_msg(target, f"✅ تم التبديل إلى: `{matched.get('model') or matched.get('name')}`", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         if act and act.get("api_key"):
             np = dict(act); np["model"] = rest; np["name"] = f"{(np.get('type') or 'custom').upper()} ({rest})"
             cfg["active_provider"] = np; save_config(cfg)
             send_text_msg(target, f"✅ تم التبديل إلى: `{rest}`", live=False)
+            set_stage_reaction(target, item_id, "✅")
             return True
         send_text_msg(target, f"⚠️ لم يتم العثور على `{rest}`. استخدم `/add` أو `/models`.", live=False)
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/models":
@@ -5252,12 +5608,12 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
             for idx, m in enumerate(models[:12], 1):
                 lines.append(f"{idx}. `{short_name(m['name'])}` (عمال: `{m.get('count', 0)}`)")
         send_long_reply(target, "\n".join(lines) or "لا توجد نماذج متاحة حالياً.")
+        set_stage_reaction(target, item_id, "✅")
         return True
 
     if cmd == "/update":
-        react_msg(target, item_id, "⏳", add=True)
         bubble = LiveBubble(target, header="⏳ *جارٍ التحديث من GitHub...*")
-        bubble.start("تنزيل النسخة الأحدث...")
+        bubble.start("أقوم بتنزيل النسخة الأحدث من GitHub...")
         upd_url = "https://raw.githubusercontent.com/M-Z-Developer/SimpleX-Agent/main/SimpleXAgent.sh"
         tmp_dl = SCRIPT_PATH + ".update.tmp"
         try:
@@ -5274,14 +5630,14 @@ def handle_bot_command(target, item_id, cmd_text, image_bytes=None, filename="",
                 os.unlink(SELF_IMPROVED_FLAG)
             bubble.finish("✅ *تم التحديث!*\n🔄 _جارٍ إعادة التشغيل الآن..._")
             save_pending_restart_notify(target, bubble.msg_id, kind="update")
-            react_msg(target, item_id, "⏳", add=False); react_msg(target, item_id, "🎉", add=True)
+            set_stage_reaction(target, item_id, "🎉")
             schedule_background_restart(f"bash {shlex.quote(SCRIPT_PATH)} restart")
         except Exception as e:
             if os.path.exists(tmp_dl):
                 try: os.unlink(tmp_dl)
                 except Exception: pass
             bubble.finish(format_user_error("فشل التحديث من GitHub", e))
-            react_msg(target, item_id, "⏳", add=False)
+            set_stage_reaction(target, item_id, "😢")
         return True
 
     if cmd in ("/improve", "/evolve"):
@@ -5402,21 +5758,28 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
 
     tts_mode = ((cfg.get("voice") or {}).get("tts_reply_mode") or "auto").lower()
     want_voice_reply = (tts_mode == "always") or (tts_mode == "auto" and from_voice)
-    react_msg(target, item_id, "👀", add=True)
-    if has_img or has_file:
-        react_msg(target, item_id, "📥", add=False)
+    set_stage_reaction(target, item_id, "👀")
+    task_obj = register_active_task(target, item_id, text or filename or (attached_file["name"] if has_file else "مهمة"), bubble=bubble)
+    task_id = task_obj["id"]
+    cancel_ev = task_obj["cancel_event"]
+    speed_ev = task_obj["speed_event"]
+
     if bubble is None:
-        bubble = LiveBubble(target, header="💭 جارٍ التفكير...", lazy=False)
+        bubble = LiveBubble(target, header=f"⏳ *أعمل على طلبك الآن...* (`{task_id}`)", lazy=False)
+        task_obj["bubble"] = bubble
         if has_img:
-            bubble.start("🖼️ تم استلام الصورة، جارٍ فحصها...")
+            bubble.start("🖼️ استلمت الصورة، أقوم بفحصها الآن...")
         elif has_file:
-            bubble.start(f"📎 تم استلام الملف ({attached_file['name']})، جارٍ قراءته...")
+            bubble.start(f"📎 استلمت الملف `{attached_file['name']}`، أقوم بقراءته الآن...")
         elif want_voice_reply:
-            bubble.start("💭 جارٍ تجهيز الرد الصوتي...")
+            bubble.start("💭 أفهم طلبك وأجهز الرد الصوتي...")
         else:
-            bubble.start("💭 جارٍ التفكير...")
+            bubble.start("💭 أفهم طلبك وأحدد الخطوات المناسبة...")
     else:
-        bubble.set_status("💭 جارٍ التفكير وتجهيز الرد...", force=True)
+        task_obj["bubble"] = bubble
+        with bubble.lock:
+            bubble.header = f"⏳ *أعمل على طلبك الآن...* (`{task_id}`)"
+        bubble.push_step("💭 أفهم طلبك وأجهز الخطوات المناسبة...")
 
     file_note = ""
     try:
@@ -5448,7 +5811,17 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
         final_reply = ""
         voice_sent_via_tool = False
 
+        speed_hint_injected = False
         for step_i in range(MAX_TOOL_STEPS):
+            if cancel_ev.is_set():
+                return
+            if speed_ev.is_set() and not speed_hint_injected:
+                speed_hint_injected = True
+                work_messages.append({
+                    "role": "user",
+                    "content": "⚡ وضع التسريع المتوازي مفعّل: أخرج جميع استدعاءات الأدوات المستقلة دفعة واحدة في نفس الخطوة ليتم تنفيذها بالتوازي في وقت واحد بأقصى سرعة.",
+                })
+            set_stage_reaction(target, item_id, "🤔")
             reply, native_calls, _, fn = invoke_ai_unified(
                 work_messages, cfg,
                 bubble=bubble if step_i == 0 else None,
@@ -5458,6 +5831,8 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                 allowed_tools=role_prof["tools"],
                 role=role,
             )
+            if cancel_ev.is_set():
+                return
             if fn:
                 fallback_notice = fn
 
@@ -5467,9 +5842,32 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                 break
 
             step_results = []
-            for t_name, t_args in tool_calls:
-                bubble.set_status(HUMAN_TOOL_LABELS.get(t_name, "⚙️ جارٍ العمل على طلبك..."), force=True)
-                tool_out, blocked = execute_agent_tool(t_name, t_args, target=target, role=role)
+            if speed_ev.is_set() and len(tool_calls) > 1:
+                set_stage_reaction(target, item_id, "⚡")
+                bubble.push_step(f"⚡ أقوم بتنفيذ {len(tool_calls)} خطوات بالتوازي في نفس الوقت لتسريع المهمة...")
+                def _run_parallel_tool(item_pair):
+                    tn, ta = item_pair
+                    h_step, _ = describe_tool_action(tn, ta)
+                    bubble.push_step(h_step, mark_prev_done=False)
+                    tout, blk = execute_agent_tool(tn, ta, target=target, role=role, on_status=bubble.push_step)
+                    return tn, ta, tout, blk
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(tool_calls))) as par_pool:
+                    par_outcomes = list(par_pool.map(_run_parallel_tool, tool_calls))
+            else:
+                par_outcomes = []
+                for t_name, t_args in tool_calls:
+                    if cancel_ev.is_set():
+                        return
+                    human_step, stage_emoji = describe_tool_action(t_name, t_args)
+                    set_stage_reaction(target, item_id, stage_emoji)
+                    bubble.push_step(human_step)
+                    tool_out, blocked = execute_agent_tool(t_name, t_args, target=target, role=role, on_status=bubble.push_step)
+                    par_outcomes.append((t_name, t_args, tool_out, blocked))
+
+            if cancel_ev.is_set():
+                return
+
+            for t_name, t_args, tool_out, blocked in par_outcomes:
                 if t_name == "send_voice" and tool_out == "VOICE_SENT_OK":
                     voice_sent_via_tool = True
                 if blocked:
@@ -5480,7 +5878,7 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                     else:
                         pending_confirmations[target] = {"code": code, "type": "dangerous_query", "expires": time.time() + 120, "payload": text}
                     bubble.finish(f"🛡️ *حماية النظام — مطلوب تأكيد واعٍ!*\n\n• *السبب:* {reason}\nللتأكيد أرسل: `{code}`\nللإلغاء: `/cancel`")
-                    react_msg(target, item_id, "👀", add=False); react_msg(target, item_id, "🛡️", add=True)
+                    set_stage_reaction(target, item_id, "🛡️")
                     return
                 step_results.append(f'<TOOL_RESULT name="{t_name}">\n{tool_out[:2400]}\n</TOOL_RESULT>')
 
@@ -5493,7 +5891,8 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
             asst_note = reply[:800] if reply else f"[استدعاء أدوات: {', '.join(n for n, _ in tool_calls)}]"
             work_messages.append({"role": "assistant", "content": asst_note})
             work_messages.append({"role": "user", "content": "\n".join(step_results)})
-            bubble.set_status("💭 جارٍ مراجعة النتائج وصياغة الرد...", force=True)
+            set_stage_reaction(target, item_id, "🤔")
+            bubble.push_step("💭 أقوم بمراجعة النتائج وصياغة الرد النهائي لك...")
 
         if not final_reply:
             work_messages.append({"role": "user", "content": "استنفدت خطوات الأدوات المتاحة. قدّم الآن ملخصاً نهائياً واضحاً ومباشراً للمستخدم بناءً على ما توصلت إليه بدون استدعاء أي أداة."})
@@ -5503,14 +5902,15 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
 
         if not final_reply:
             bubble.finish("⚠️ ما وصلني رد واضح هالمرة، جرّب ترسل مرة ثانية.")
-            react_msg(target, item_id, "👀", add=False)
+            set_stage_reaction(target, item_id, "⚠️")
             return
 
         append_history(target, text, final_reply, had_image=need_vision, file_note=file_note)
         if voice_sent_via_tool:
             bubble.discard()
         elif want_voice_reply:
-            bubble.set_status("🎙️ جارٍ تسجيل الرد الصوتي...", force=True)
+            set_stage_reaction(target, item_id, "🎙️")
+            bubble.push_step("🎙️ أقوم بتسجيل الرد الصوتي لك الآن...")
             tts_path = synthesize_tts_audio(final_reply, cfg, preferred_ext=voice_ext)
             if tts_path:
                 bubble.discard()
@@ -5521,13 +5921,15 @@ def run_ai_job(target, item_id, text, image_bytes=None, filename="", inline_data
                 bubble.finish(f"{fallback_notice}{final_reply}")
         else:
             bubble.finish(f"{fallback_notice}{final_reply}")
-        react_msg(target, item_id, "👀", add=False)
-        react_msg(target, item_id, "✅", add=True)
+        if not cancel_ev.is_set():
+            set_stage_reaction(target, item_id, "✅")
     except Exception as e:
-        log(f"❌ AI error: {e}")
-        bubble.finish(format_user_error("تعذر إتمام الرد", e))
-        react_msg(target, item_id, "👀", add=False)
-        react_msg(target, item_id, "😢", add=True)
+        if not cancel_ev.is_set():
+            log(f"❌ AI error: {e}")
+            bubble.finish(format_user_error("تعذر إتمام الرد", e))
+            set_stage_reaction(target, item_id, "😢")
+    finally:
+        unregister_active_task(task_id, final_status=("cancelled" if cancel_ev.is_set() else "done"))
 
 # ==================== استقبال الأحداث من SimpleX Chat ====================
 def schedule_inline_fallback(file_id, delay=25.0):
@@ -5578,18 +5980,16 @@ def handle_incoming_audio(target, item_id, text, full_path, file_name, mtype):
         return
     # Voice note: immediate reaction + clear human status updates -> reply with voice + text below
     cfg = load_config()
-    react_msg(target, item_id, "👂", add=True)
-    bubble = LiveBubble(target, header="🎧 تم استلام رسالتك الصوتية...", lazy=False)
-    bubble.start("🎧 تم استلام رسالتك الصوتية، جارٍ الاستماع إليها...")
+    set_stage_reaction(target, item_id, "👂")
+    bubble = LiveBubble(target, header="🎧 *استلمت رسالتك الصوتية...*", lazy=False)
+    bubble.start("🎧 أقوم بالاستماع إلى رسالتك الصوتية وتحويلها إلى نص...")
     in_ext = os.path.splitext((file_name or full_path).lower())[1] or ".ogg"
     try:
         transcript, _ = transcribe_audio_file(full_path, cfg)
-        react_msg(target, item_id, "👂", add=False)
         combined_text = f"{transcript}\n({text})".strip() if text else transcript
         run_ai_job(target, item_id, combined_text, from_voice=True, voice_ext=in_ext, bubble=bubble)
     except Exception as e:
-        react_msg(target, item_id, "👂", add=False)
-        react_msg(target, item_id, "😢", add=True)
+        set_stage_reaction(target, item_id, "😢")
         bubble.finish(format_user_error("تعذر فهم الرسالة الصوتية", e))
 
 def dispatch_incoming_file(target, item_id, text, full_path, file_name, mtype):
@@ -5659,7 +6059,7 @@ def process_chat_item(achat):
                         "/backup", "/restore", "/restoresys", "/add", "/rename",
                         "/rebio", "/bio", "/desc", "/setbio", "/rephoto", "/avatar",
                         "/mood", "/providers", "/send", "/sendfile", "/getfile", "/files",
-                        "/sysinfo", "/exec", "/improve", "/evolve", "/cancel"):
+                        "/sysinfo", "/exec", "/improve", "/evolve", "/cancel", "/speed", "/tasks"):
                 executor.submit(handle_bot_command, target, item_id, text)
                 return
         if handle_interactive_followup(target, item_id, text):
